@@ -1,0 +1,28 @@
+{
+  "workstation": {
+    "user": "sam",
+    "usual_online": ["mon-fri 18-23", "sat-sun 10-23"],
+    "reserve": {
+      "online": {"cpu": 2, "ram": 6, "gpu": 2.5},
+      "offline": {"cpu": 1, "ram": 2, "gpu": 0.5}
+    },
+    "disk": {
+      "label": "NVMe SSD",
+      "keep_free": 40,
+      "cold": ["/srv/media/agents"],
+      "advice": "Keep active work on the SSD. Move large files you rarely use to the HDD and note the new location in the project."
+    },
+    "fits": "16 threads, 32 GB RAM, 16 GB GPU. The only machine for GPU work."
+  },
+  "homeserver": {
+    "reserve": {
+      "online": {"cpu": 0.5, "ram": 1.5}
+    },
+    "disk": {
+      "label": "SATA SSD",
+      "keep_free": 10,
+      "cold": ["/srv/cold/agents"]
+    },
+    "fits": "12 threads, 16 GB RAM, no GPU. Good for builds and tests that can wait."
+  }
+}

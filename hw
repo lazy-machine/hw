@@ -1,0 +1,1756 @@
+#!/usr/bin/env python3
+"""hw: the shared booking list for this machine's CPU, RAM, GPU and disk.
+
+It records and reports. It never limits, stops or kills a job.
+
+  hw                                  what is running, booked and free, here and on the other machine
+  hw run NAME [asks] -- CMD...        check, book, run and measure a heavy job (--bg to leave it running)
+  hw book NAME [asks] [when]          book without starting: --at TIME, --daily HH:MM (24h at most), or an already
+                                      running --unit UNIT / --pid PID; with none of these the hold starts now
+  hw attach NAME --pid PID [--pid PID ...]  add processes to an active hw run or one-off booking
+  hw extend NAME --for DUR            add DUR to a booking's end, or from now when a job is already overdue
+  hw done NAME                        drop a booking (a running job is not touched)
+  hw log [NAME]                       what past runs really used
+  hw disk                             disk space, live I/O and where cold files go
+  hw web [--bind ADDR] [--port 8470]  the owner's web panel, on the tailnet only; agents do not need it
+
+asks: --gpu GB --ram GB --cpu CORES --disk GB --for DUR (90m, 6h, 2d). Estimate what the job will use.
+Allow headroom. For --disk, count the most extra space needed at once, including temporary copies. Set
+--disk-path to the receiving folder (default: current folder). Concurrent writers need separate folders.
+Deleting 45 GB or renaming files on one drive needs no disk booking. Moving 45 GB to another drive needs
+--disk 45 on that drive. Never reserve space being freed. Use --disk 0 to override a previous disk estimate.
+`hw run` fills missing asks from your booking for that time or from earlier runs of NAME, so only a first
+run needs a guess. Start NAME with the project and reuse it for the same kind of job: chess-train, llm-bench.
+--note says what a booking is for. --low gives a job less CPU when the machine is busy. `done` and `extend`
+act on your own bookings; --owner names someone else's. A slot you booked is yours when its time comes: a run
+of NAME that uses all of a one-off slot takes its place, and a smaller or shorter run leaves the rest booked
+until its end. Daily bookings always stay.
+
+Heavy means more than 2 GB of GPU memory, more than 4 cores or 8 GB of RAM for over 10 minutes, or more than
+10 GB written to disk. Lighter jobs skip hw. Quick hardware checks and light browsing on an agent
+desktop are exempt. Game clients follow the normal thresholds, even during desktop tests. Before launch,
+estimate the combined use of the client and any local server for the test. If heavy, book them together.
+For separate launches, attach the extra PIDs to hw run, or book first and attach all actual PIDs.
+A single running job takes priority over a remaining reservation with the same name and owner.
+Repeat attach for a replacement PID while another stays alive. Attached trees count once, even if nested.
+The booking ends when the original job and all attached roots exit. Attach adds live RAM, GPU and CPU.
+Disk tracking stays limited to the original run folder.
+
+Disk I/O is advisory. Busy is time with I/O in progress on the whole device. Check read/write rates and
+10-second I/O pressure (time some or all active tasks stalled). If stalls persist, stagger heavy transfers.
+Only space is booked.
+
+A heavy job that does not fit is not started (exit 3). The output names the holder and the first free
+slot. For CPU, RAM and GPU it also says whether the other machine has room. Then book that slot and come back
+when it starts, shrink the ask, ask the holder, move the job to the other machine, or pass --anyway if sharing
+is fine. More GPU is bookable while the user is logged out; `hw` shows when that usually is.
+"""
+import argparse, contextlib, fcntl, glob, io, json, math, os, re, shlex, shutil, signal, socket, subprocess, sys, threading, time, uuid
+from collections import deque
+from datetime import datetime, timedelta
+from pathlib import Path
+
+GIB = 1 << 30
+HOME = Path(os.environ.get('HW_DIR') or Path.home() / '.local/state/hw')
+CLAIMS, LOGS, HISTORY = HOME / 'claims', HOME / 'logs', HOME / 'history.jsonl'
+HOST = os.environ.get('HW_HOST') or socket.gethostname()
+MACHINES = Path(os.environ.get('HW_CONFIG') or Path.home() / '.config/hw/machines.json')
+AXES = ('cpu', 'ram', 'gpu')
+LABEL = {'cpu': 'cores', 'ram': 'GB RAM', 'gpu': 'GB GPU'}
+SHORT = {'cpu': 'CPU', 'ram': 'RAM', 'gpu': 'GPU'}
+UNIT = {'cpu': 'cores', 'ram': 'GB', 'gpu': 'GB'}
+CGROOT = '/sys/fs/cgroup'
+STARTING = 60
+OVERDUE_HOLD = 900
+UNBOOKED = {'gpu': 1.0, 'ram': 4.0, 'cpu': 1.5}
+DISK_EVERY = 600
+DU_MAX_AGE = 6 * 3600
+WEB_PORT = 8470
+PEER_TIMEOUT = 2.0
+PEER_KEYS = {'total', 'free', 'live', 'disk', 'drives', 'presence', 'timeline', 'claims', 'unbooked'}
+
+
+def read(path, default=''):
+    try:
+        return Path(path).read_text()
+    except OSError:
+        return default
+
+
+def gpu_card():
+    best = None
+    for p in glob.glob('/sys/class/drm/card*/device/mem_info_vram_total'):
+        total = int(read(p, '0') or 0)
+        if total >= 4 * GIB and (not best or total > best[1]):
+            best = (os.path.dirname(p), total)
+    return best
+
+
+def machine():
+    mem = dict(re.findall(r'(\w+):\s+(\d+) kB', read('/proc/meminfo')))
+    card = gpu_card()
+    total = {'cpu': float(os.cpu_count()), 'ram': int(mem['MemTotal']) / 2**20, 'gpu': card[1] / GIB if card else 0.0}
+    used = int(read(card[0] + '/mem_info_vram_used', '0') or 0) if card else 0
+    free = {'cpu': max(0.0, total['cpu'] - os.getloadavg()[0]), 'ram': int(mem['MemAvailable']) / 2**20,
+            'gpu': (card[1] - used) / GIB if card else 0.0}
+    return total, free
+
+
+def machines():
+    try:
+        found = json.loads(MACHINES.read_text())
+    except (OSError, ValueError):
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def profile():
+    return machines().get(HOST, {})
+
+
+def seat_session(user):
+    """The id of the user's session at the machine itself, or None."""
+    try:
+        out = subprocess.run(['loginctl', 'list-sessions', '--no-legend'], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return next((f[0] for f in map(str.split, out.splitlines()) if len(f) > 3 and f[2] == user and f[3].startswith('seat')), None)
+
+
+def slots(spec):
+    """Hours of the week as (weekday, hour) from entries like "mon-fri 18-24" or "sat 10-02"."""
+    days, out = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'], set()
+    for entry in spec:
+        m = re.fullmatch(r'(\w{3})(?:-(\w{3}))? (\d{1,2})-(\d{1,2})', entry.strip().lower())
+        if not m or m.group(1) not in days or (m.group(2) or 'mon') not in days:
+            sys.exit(f'hw: bad usual_online entry {entry!r} in {MACHINES}: use forms like "mon-fri 18-24"')
+        d0, d1 = days.index(m.group(1)), days.index(m.group(2) or m.group(1))
+        h0, h1 = int(m.group(3)), int(m.group(4))
+        for d in range(d0, d0 + (d1 - d0) % 7 + 1):
+            for h in range(h0, h1 if h1 > h0 else h1 + 24):
+                out.add(((d + h // 24) % 7, h % 24))
+    return out
+
+
+class Presence:
+    """Whether the machine's user is at it: for the next hour from the login session, later from their usual hours."""
+
+    def __init__(self, now):
+        self.now, self.user = now, profile().get('user')
+        self.live = bool(self.user) and seat_session(self.user) is not None
+        self.slots = slots(profile().get('usual_online', []))
+
+    def online(self, t):
+        if not self.user:
+            return True
+        if t < self.now + 3600:
+            return self.live
+        d = datetime.fromtimestamp(t)
+        return (d.weekday(), d.hour) in self.slots
+
+    def offline_today(self):
+        hour = datetime.fromtimestamp(self.now).replace(minute=0, second=0, microsecond=0)
+        spans = []
+        for i in range(24):
+            h = hour + timedelta(hours=i)
+            if not self.online(h.timestamp() + 1):
+                if spans and spans[-1][1] == h:
+                    spans[-1][1] = h + timedelta(hours=1)
+                else:
+                    spans.append([h, h + timedelta(hours=1)])
+        return ', '.join(f'{s:%H:%M}-{e:%H:%M}' for s, e in spans)
+
+
+def reserve(online):
+    r = profile().get('reserve', {})
+    base, light = r.get('online' if online else 'offline', r.get('online', {})), r.get('light', {})
+    return {a: base.get(a, 0) + light.get(a, 0) for a in AXES}
+
+
+def capacity(total, presence):
+    def at(t):
+        kept = reserve(presence.online(t))
+        return {a: max(0.0, total[a] - kept[a]) for a in AXES}
+    at.edges = {presence.now + 3600} if presence.user else set()
+    return at
+
+
+def boot():
+    return time.time() - float(read('/proc/uptime', '0 0').split()[0])
+
+
+def started(pid):
+    stat = read(f'/proc/{pid}/stat')
+    if not stat:
+        return None
+    return boot() + int(stat.rsplit(')', 1)[1].split()[19]) / os.sysconf('SC_CLK_TCK')
+
+
+def cgroup_pids(cg):
+    pids = []
+    for f in glob.glob(f'{CGROOT}{cg}/**/cgroup.procs', recursive=True):
+        pids += [int(x) for x in read(f).split()]
+    return pids
+
+
+def tree(pid):
+    out, todo = [], [pid]
+    while todo:
+        p = todo.pop()
+        out.append(p)
+        for f in glob.glob(f'/proc/{p}/task/*/children'):
+            todo += [int(x) for x in read(f).split()]
+    return out
+
+
+def vram(pids):
+    clients, extra = {}, 0
+    for pid in set(pids):
+        files = glob.glob(f'/proc/{pid}/fdinfo/*')
+        if not files:
+            continue
+        local = {}
+        for f in files:
+            text = read(f)
+            if 'drm-memory-vram' not in text:
+                continue
+            kv = dict(line.split(':', 1) for line in text.splitlines() if ':' in line)
+            key = (kv.get('drm-pdev', '').strip(), kv.get('drm-client-id', '').strip())
+            local[key] = int(kv['drm-memory-vram'].split()[0]) * 1024
+        clients.update(local)
+        # KFD includes compute queue buffers. Subtract even inherited DRM clients before deduplication.
+        compute = sum(int(read(f) or 0) for f in glob.glob(f'/sys/class/kfd/kfd/proc/{pid}/vram_*'))
+        extra += max(0, compute - sum(local.values()))
+    return (sum(clients.values()) + extra) / GIB
+
+
+def measure(cg=None, pid=None, *, pids=None, extra=()):
+    """Current use of a cgroup or a process tree: gpu and ram in GB (the job's own memory, without file cache),
+    CPU seconds, oldest start."""
+    if pids is None:
+        pids = cgroup_pids(cg) if cg else tree(pid)
+    outside = set(extra).difference(pids)
+    if outside:
+        pids = outside.union(pids)
+    starts = [s for s in map(started, pids) if s]
+    out = {'gpu': vram(pids), 'since': min(starts) if starts else None, 'alive': bool(starts)}
+    if cg:
+        stat = dict(line.split() for line in read(f'{CGROOT}{cg}/memory.stat').splitlines() if len(line.split()) == 2)
+        out['ram'] = (int(stat.get('anon', 0)) + int(stat.get('shmem', 0))) / GIB
+        usec = re.search(r'usage_usec (\d+)', read(f'{CGROOT}{cg}/cpu.stat'))
+        out['cpu_secs'] = int(usec.group(1)) / 1e6 if usec else 0.0
+    else:
+        out.update(ram=0.0, cpu_secs=0.0)
+    if outside or not cg:
+        rss = ticks = 0
+        for p in outside if cg else pids:
+            status = read(f'/proc/{p}/status')
+            rss += sum(map(int, re.findall(r'^Rss(?:Anon|Shmem):\s+(\d+)', status, re.M)))
+            stat = read(f'/proc/{p}/stat')
+            if stat:
+                f = stat.rsplit(')', 1)[1].split()
+                ticks += int(f[11]) + int(f[12])
+        out['ram'] += rss / 2**20
+        out['cpu_secs'] += ticks / os.sysconf('SC_CLK_TCK')
+    return out
+
+
+def process_stamp(pid):
+    stat = read(f'/proc/{pid}/stat')
+    if stat:
+        fields = stat.rsplit(')', 1)[1].split()
+        if fields[0] not in ('Z', 'X'):
+            return read('/proc/sys/kernel/random/boot_id').strip() + ':' + fields[19]
+
+
+def live_roots(c):
+    return {pid: stamp for pid, stamp in c['roots'].items() if process_stamp(int(pid)) == stamp}
+
+
+def tracked_pids(c):
+    pids = {p for pid in live_roots(c) for p in tree(int(pid))} if 'roots' in c else set()
+    if c.get('pid') and not c.get('cgroup'):
+        start = started(c['pid'])
+        if start is not None and (not c.get('pidstart') or abs(start - c['pidstart']) <= 2):
+            pids.update(tree(c['pid']))
+    return pids
+
+
+def usage(c):
+    if c.get('cgroup'):
+        return measure(c['cgroup'], extra=tracked_pids(c))
+    return measure(pids=tracked_pids(c))
+
+
+def folder_gb(path, timeout=300):
+    try:
+        out = subprocess.run(['du', '-sx', '--block-size=1M', str(path)], capture_output=True, text=True, timeout=timeout).stdout
+        return int(out.split()[0]) / 1024
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+
+def disk_free(path=None):
+    path = Path(path or Path.home())
+    return shutil.disk_usage(next(p for p in (path, *path.parents) if p.exists())).free / GIB
+
+
+def device(path=None):
+    """The filesystem that holds path, or its nearest existing parent. No path means the home folder."""
+    path = Path(path or Path.home())
+    for p in (path, *path.parents):
+        with contextlib.suppress(OSError):
+            return p.stat().st_dev
+    return None
+
+
+def disk_mount(path):
+    if not path:
+        return 'home'
+    folder = Path(os.path.realpath(path))
+    for cold in profile().get('disk', {}).get('cold', []):
+        if folder.is_relative_to(Path(cold).parent):
+            return str(Path(cold).parent)
+    if device(path) == device():
+        return 'home'
+    # Btrfs subvolumes can have different st_dev values and share the same free space.
+    mounts = {}
+    for line in read('/proc/self/mountinfo').splitlines():
+        fields = line.split()
+        if len(fields) >= 5:
+            mounts[Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), fields[4]))] = fields[2]
+    def filesystem(p):
+        return next((mounts[x] for x in (p, *p.parents) if x in mounts), None)
+    fs = filesystem(folder)
+    if fs and fs == filesystem(Path.home().resolve()):
+        return 'home'
+    return next((str(p) for p in (folder, *folder.parents) if p in mounts or p.is_mount()), 'other disk')
+
+
+def drive_paths(conf):
+    return {'disk': Path.home(), **{f'hdd{i}': Path(path) for i, path in enumerate(conf.get('cold', []), 1)}}
+
+
+def drive_label(mount, conf=None):
+    if conf is None:
+        conf = profile().get('disk', {})
+    if mount == 'home':
+        return conf.get('label', 'Home disk')
+    if any(str(Path(p).parent) == mount for p in conf.get('cold', [])):
+        return Path(mount).name.capitalize() + ' HDD'
+    return mount
+
+
+def drive_states(conf, claims=()):
+    drives, seen = {}, set()
+    for key, path in drive_paths(conf).items():
+        home = key == 'disk'
+        mount = 'home' if home else str(path.parent)
+        label = drive_label(mount, conf)
+        dev = device(path)
+        if not home and (dev in seen or not path.is_dir() or not path.parent.is_mount()):
+            drives[key] = {'label': label, 'mount': mount, 'offline': True}
+            continue
+        try:
+            size = shutil.disk_usage(path)
+        except OSError:
+            if home:
+                raise
+            drives[key] = {'label': label, 'mount': mount, 'offline': True}
+            continue
+        seen.add(dev)
+        keep = conf.get('keep_free', 0) if home else 0
+        free, held = size.free / GIB, promised(claims, path)
+        drives[key] = {'label': label, 'mount': mount, 'free': free, 'total': size.total / GIB,
+                       'keep_free': keep, 'promised': held, 'low': free - held < keep}
+    return drives
+
+
+def io_devices(drives):
+    mounts = {}
+    for line in read('/proc/self/mounts').splitlines():
+        fields = line.split()
+        if len(fields) >= 2:
+            mounts[Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), fields[1]))] = fields[0]
+    devices = {}
+    for d in drives.values():
+        if d.get('offline'):
+            continue
+        mount = d['mount']
+        folder = (Path.home() if mount == 'home' else Path(mount)).resolve()
+        source = next((mounts[x] for x in (folder, *folder.parents) if x in mounts), '')
+        if not source.startswith('/dev/'):
+            continue
+        with contextlib.suppress(OSError):
+            dev = os.stat(source).st_rdev
+            block = Path(f'/sys/dev/block/{os.major(dev)}:{os.minor(dev)}').resolve(strict=True)
+            if (block / 'partition').exists():
+                block = block.parent
+            devices[mount] = block
+    return devices
+
+
+def io_counters(blocks):
+    counters = {}
+    for block in blocks:
+        fields = read(block / 'stat').split()
+        with contextlib.suppress(ValueError, IndexError):
+            counters[block] = tuple(int(fields[i]) for i in (2, 6, 9))
+    return time.monotonic(), counters
+
+
+def io_rates(before, after, seconds):
+    if not before or not after or seconds <= 0:
+        return None
+    reads, writes, busy = (b - a for a, b in zip(before, after))
+    if min(reads, writes, busy) < 0:
+        return None
+    return {'read_mib_s': round(reads / 2048 / seconds, 2), 'write_mib_s': round(writes / 2048 / seconds, 2),
+            'busy_pct': min(100, round(busy / (10 * seconds), 1))}
+
+
+_last_io = (0, {})
+
+
+def disk_io(drives):
+    global _last_io
+    devices = io_devices(drives)
+    blocks = set(devices.values())
+    drive_io = {}
+    if blocks:
+        start, before = _last_io
+        end, after = io_counters(blocks)
+        if not .25 <= end - start <= 10 or not blocks.issubset(before):
+            start, before = end, after
+            time.sleep(.25)
+            end, after = io_counters(blocks)
+        _last_io = end, after
+        for mount, block in devices.items():
+            rates = io_rates(before.get(block), after.get(block), end - start)
+            if rates:
+                drive_io[mount] = rates
+    out = {'drive_io': drive_io}
+    pressure = {k: float(v) for k, v in re.findall(r'^(some|full) avg10=(\d+(?:\.\d+)?) ', read('/proc/pressure/io'), re.M)}
+    if pressure.keys() == {'some', 'full'}:
+        out['io_pressure'] = {**pressure, 'high': pressure['full'] >= 10}
+    return out
+
+
+def print_io(drives, live):
+    p = live.get('io_pressure')
+    if p:
+        warning = ' HIGH, stagger heavy transfers' if p.get('high') else ''
+        print(f'  I/O stalls (10s): some tasks {p["some"]:g}%, all active tasks {p["full"]:g}%{warning}')
+    for d in drives.values():
+        if d.get('offline'):
+            continue
+        io = live['drive_io'].get(d['mount'])
+        reading = (f'{io["busy_pct"]:g}% busy, {io["read_mib_s"]:g} MiB/s read, {io["write_mib_s"]:g} MiB/s write'
+                   if io else 'unavailable')
+        print(f'  {d["label"]} I/O: {reading}')
+
+
+def promised(claims, path=None):
+    """Disk still to be written on this filesystem. A job and the booking it runs in count as the larger of the two."""
+    mount, now, groups = disk_mount(path), time.time(), {}
+    for c in claims:
+        if disk_mount(c.get('disk_path')) == mount:
+            left = max(0.0, c.get('disk', 0) - c.get('written', 0))
+            current = c.get('job') or windows(c, now, now + 1, now)
+            groups.setdefault((c['name'], c['owner']) if current else c['id'], [0.0, 0.0])[0 if c.get('job') else 1] += left
+    return sum(map(max, groups.values()))
+
+
+def save(c):
+    CLAIMS.mkdir(parents=True, exist_ok=True)
+    tmp = CLAIMS / f".{c['id']}.tmp"
+    tmp.write_text(json.dumps({k: v for k, v in c.items() if not k.startswith('_')}))
+    tmp.replace(CLAIMS / f"{c['id']}.json")
+
+
+def drop(c):
+    (CLAIMS / f"{c['id']}.json").unlink(missing_ok=True)
+
+
+def load(now=None):
+    """Live claims. A job claim carries its current use in '_use'; dead jobs and past bookings are removed."""
+    now = now or time.time()
+    out = []
+    for p in sorted(CLAIMS.glob('*.json')):
+        try:
+            c = json.loads(p.read_text())
+        except (OSError, ValueError):
+            continue
+        if c.get('job'):
+            if c.get('cgroup') or c.get('pid') or c.get('roots'):
+                c['_use'] = usage(c)
+                if not c['_use']['alive']:
+                    drop(c)
+                    continue
+            elif now - c['created'] > STARTING:
+                drop(c)
+                continue
+        elif not c.get('daily') and c['end'] < now:
+            drop(c)
+            continue
+        out.append(c)
+    return out
+
+
+def windows(c, lo, hi, now):
+    if c.get('daily'):
+        h, m = map(int, c['daily'].split(':'))
+        day = datetime.fromtimestamp(lo).replace(hour=h, minute=m, second=0, microsecond=0) - timedelta(days=1)
+        out = []
+        while day.timestamp() < hi:
+            s = day.timestamp()
+            if s + c['secs'] > lo:
+                out.append((s, s + c['secs']))
+            day += timedelta(days=1)
+        return out
+    end = max(c['end'], now + OVERDUE_HOLD) if c.get('job') else c['end']
+    return [(c['start'], end)] if c['start'] < hi and end > lo else []
+
+
+def hours(lo, hi):
+    t = datetime.fromtimestamp(lo).replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+    while t.timestamp() < hi:
+        yield t.timestamp()
+        t += timedelta(hours=1)
+
+
+def grouped(held, a):
+    """Per (name, owner): [jobs, bookings]. A job and a booking with the same name and owner hold the larger of
+    the two, not the sum."""
+    groups = {}
+    for c in held:
+        groups.setdefault((c['name'], c['owner']), [0.0, 0.0])[0 if c.get('job') else 1] += c.get(a, 0)
+    return groups
+
+
+def conflicts(ask, lo, hi, claims, cap, now, me=None):
+    """First overbooked moment per resource in [lo, hi): {axis: (time, holders)}. cap is a dict or a function of
+    time. A job and a booking with the same name and owner hold the larger of the two, not the sum; `me` is the
+    name and owner of the asker, whose ask is weighed against its own booking the same way."""
+    capf = cap if callable(cap) else (lambda t: cap)
+    spans = [(s, e, c) for c in claims for s, e in windows(c, lo, hi, now)]
+    points = {lo} | {s for s, _, _ in spans if lo < s < hi}
+    if callable(cap):
+        points |= set(hours(lo, hi)) | {t for t in getattr(cap, 'edges', ()) if lo < t < hi}
+    out = {}
+    for t in sorted(points):
+        held, limit = [(e, c) for s, e, c in spans if s <= t < e], capf(t + 1)
+        for a in AXES:
+            groups = grouped([c for _, c in held], a)
+            jobs, booked = groups.pop(me, (0.0, 0.0))
+            if a not in out and ask[a] and sum(map(max, groups.values())) + max(ask[a] + jobs, booked) > limit[a] + 0.05:
+                out[a] = (t, [(e, c) for e, c in held if c[a] and (c.get('job') or (c['name'], c['owner']) != me)])
+    return out
+
+
+def first_slot(ask, lo, secs, claims, cap, now, me=None):
+    far = lo + 14 * 86400
+    ends = {e for c in claims for _, e in windows(c, lo, far, now) if e > lo}
+    if callable(cap):
+        ends |= {t for t in hours(lo, far) if cap(t + 1) != cap(t - 1)} | {t for t in getattr(cap, 'edges', ()) if t > lo}
+    for t in sorted({math.ceil(e / 60) * 60 for e in ends}):
+        if not conflicts(ask, t, t + secs, claims, cap, now, me):
+            return t
+    return None
+
+
+def when(t):
+    return datetime.fromtimestamp(t).strftime('%b %d %H:%M')
+
+
+def span(secs):
+    if secs < 60:
+        return f'{int(secs)}s'
+    m = int(round(secs / 60))
+    d, h, m = m // 1440, m % 1440 // 60, m % 60
+    return ''.join(f'{v}{u}' for v, u in ((d, 'd'), (h, 'h'), (m, 'm')) if v) or '0m'
+
+
+def num(x):
+    return f'{x:.1f}'.rstrip('0').rstrip('.')
+
+
+def duration(text):
+    parts = re.findall(r'(\d+(?:\.\d+)?)([dhm])', text)
+    if not parts or ''.join(a + b for a, b in parts) != text:
+        raise argparse.ArgumentTypeError(f'bad duration {text!r}: use forms like 90m, 6h, 1h30m, 2d')
+    return sum(float(v) * {'d': 86400, 'h': 3600, 'm': 60}[u] for v, u in parts)
+
+
+def clock(text):
+    if not re.fullmatch(r'\d{1,2}:\d{2}', text) or not (int(text.split(':')[0]) < 24 and int(text.split(':')[1]) < 60):
+        raise argparse.ArgumentTypeError(f'bad time {text!r}: use HH:MM')
+    return f"{int(text.split(':')[0]):02d}:{text.split(':')[1]}"
+
+
+def moment(text):
+    if re.fullmatch(r'\d{1,2}:\d{2}', text):
+        h, m = map(int, clock(text).split(':'))
+        t = datetime.now().replace(hour=h, minute=m, second=0, microsecond=0)
+        return (t if t > datetime.now() else t + timedelta(days=1)).timestamp()
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        raise argparse.ArgumentTypeError(f'bad time {text!r}: use HH:MM or "YYYY-MM-DD HH:MM"')
+
+
+def owner(a):
+    return a.owner or os.environ.get('HW_OWNER') or (
+        'thread ' + os.environ['T3CODE_THREAD_ID'] if os.environ.get('T3CODE_THREAD_ID') else os.environ.get('USER', '?'))
+
+
+def asks(c, drive=None):
+    parts = [f'{num(c[a])} {LABEL[a]}' for a in AXES if c[a]]
+    if c.get('disk'):
+        parts.append(f'{num(c["disk"])} GB disk on {drive or drive_label(disk_mount(c.get("disk_path")))}')
+    return ', '.join(parts) or 'nothing'
+
+
+def who(c):
+    return c['owner'] + (f' "{c["note"]}"' if c.get('note') else '')
+
+
+def peer_urls():
+    """The other machines' `hw web` addresses by name. HW_PEERS (name=url, comma separated) replaces them."""
+    if 'HW_PEERS' in os.environ:
+        return dict(p.split('=', 1) for p in os.environ['HW_PEERS'].split(',') if p)
+    return {n: f'http://{n}:{WEB_PORT}' for n in machines() if n != HOST}
+
+
+def peer_state(name, url, hours):
+    import http.client, urllib.request
+    try:
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with direct.open(f'{url}/api/local?hours={hours:g}', timeout=PEER_TIMEOUT) as r:
+            state = json.loads(r.read(), parse_constant=int)  # int() refuses NaN and Infinity
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        return {'error': f'no answer ({getattr(e, "reason", None) or e})'}
+    whole = isinstance(state, dict) and state.get('host') == name and PEER_KEYS <= state.keys()
+    return state if whole else {'error': 'broken answer'}
+
+
+def ask_peers(hours=1):
+    """Start asking every other machine for its state. Call the result to get {name: state or {'error': why}}."""
+    found, deadline = {}, time.monotonic() + PEER_TIMEOUT + 0.2
+    threads = {n: threading.Thread(target=lambda n=n, url=url: found.update({n: peer_state(n, url, hours)}), daemon=True)
+               for n, url in peer_urls().items()}
+    for t in threads.values():
+        t.start()
+
+    def collect():
+        for t in threads.values():
+            t.join(max(0.0, deadline - time.monotonic()))
+        return {n: found.get(n) or {'error': 'no answer in time'} for n in threads}
+    return collect
+
+
+def daily_spans(start, secs, now):
+    """The (start, end) of each day of a daily booking over the next 14 days, today's included."""
+    return [(max(t, now), t + secs) for t in (start + d * 86400 for d in range(-1, 14)) if t + secs > now]
+
+
+def shortfalls(state, ask, disk, spans, live):
+    """What another machine lacks for this ask over every (start, end) in spans, as text per resource. Empty when
+    it fits. live also counts what is free there right now."""
+    out = []
+    for x in AXES:
+        if not ask[x]:
+            continue
+        if not state['total'][x]:
+            out.append(f'no {SHORT[x]}')
+            continue
+        room = min(seg['ceiling'] - seg['booked'] for seg in state['timeline'][x]
+                   if any(seg['start'] < hi and seg['end'] > lo for lo, hi in spans))
+        if live and x != 'cpu':
+            room = min(room, state['free'][x])
+        if ask[x] > room + 0.05:
+            out.append(f'{SHORT[x]}: {num(max(0.0, room))} of the {num(ask[x])} {UNIT[x]} asked')
+    home = state['disk']
+    room = home['free'] - home['keep_free'] - home['promised']
+    if disk and disk > room:
+        out.append(f'{home["label"]}: {num(max(0.0, room))} of the {num(disk)} GB asked')
+    return out
+
+
+def suggest_peers(a, lo, live):
+    """After a refusal, say whether another machine can take the job."""
+    now, daily = time.time(), getattr(a, 'daily', None)
+    spans = daily_spans(moment(daily), a.secs, now) if daily else [(lo, lo + a.secs)]
+    at = f'daily at {daily} over the next 14 days' if daily else 'now' if live else f'from {when(lo)}'
+    hours = (spans[-1][1] - now) / 3600
+    if hours > 336 and not daily:
+        print('other machine: not checked, its bookings are only known 14 days ahead.')
+        return
+    for name, state in ask_peers(min(336, math.ceil(hours) + 1))().items():
+        short = None
+        if 'error' not in state:
+            try:
+                short = shortfalls(state, {x: getattr(a, x) for x in AXES}, a.disk, spans, live)
+            except Exception:
+                state = {'error': 'broken answer'}
+        if short is None:
+            print(f'other machine {name}: {state["error"]}, so its load is unknown.')
+        elif short:
+            print(f'other machine {name}: does not fit {at} either ({"; ".join(short)}).')
+        else:
+            print(f'other machine {name}: HAS ROOM for this {at}. Run it there instead.')
+
+
+def history(name=None):
+    rows = []
+    for line in read(HISTORY).splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get('host') == HOST and (name is None or r['name'] == name):
+            rows.append(r)
+    return rows
+
+
+def fill(a, slot=None):
+    """Take missing asks from the caller's booking for this run, else from earlier runs of the same name: the
+    highest use among the last five that ended well after a minute or more, or what the last run asked for when
+    none did."""
+    past = history(a.name)
+    good = [r for r in past if r['exit'] == 0 and r['secs'] >= 60][-5:]
+    given = any(getattr(a, x) is not None for x in AXES + ('disk',))
+    if slot:
+        for axis in AXES + ('disk',):
+            if getattr(a, axis) is None:
+                setattr(a, axis, float(slot.get(axis, 0)))
+        a.secs = a.secs or slot['_left']
+        booked = slot.get('disk_path')
+        if not a.disk_path and booked in profile().get('disk', {}).get('cold', []):
+            a.disk_path = os.getcwd()
+            shared = Path(a.disk_path) in (Path(booked), Path(booked).parent)
+            if shared or (a.disk and disk_mount(a.disk_path) != disk_mount(booked)):
+                sys.exit(f'hw: {a.name} is booked on {drive_label(disk_mount(booked))}. Pass --disk-path with the receiving folder for this job.')
+        a.disk_path = a.disk_path or booked
+        print(f'hw: from your booking of {a.name}: {asks(vars(a))} for {span(a.secs)}', file=sys.stderr)
+        return
+    guessed = False
+    for axis in AXES + ('disk',):
+        if getattr(a, axis) is not None:
+            continue
+        if good:
+            used = max(r.get(axis, 0) for r in good)
+            used = 0 if axis == 'disk' and used < 1 else used
+            setattr(a, axis, max(0.0, math.ceil((used - 0.05) * 2) / 2) if axis == 'cpu' else math.ceil(used * 1.1 * 2) / 2)
+        elif past:
+            setattr(a, axis, float(past[-1]['asked'].get(axis, 0)))
+        elif given:
+            setattr(a, axis, 0.0)
+        guessed = guessed or bool(past)
+    if a.secs is None and past:
+        a.secs = math.ceil(max(r['secs'] for r in good) * 1.2 / 300) * 300 if good else past[-1]['asked_secs']
+        guessed = True
+    if a.secs is None or not given and not past:
+        sys.exit(f'hw: no earlier run of {a.name!r} to copy from. Pass --for and at least one of --gpu, --ram, --cpu, '
+                 '--disk; a rough guess is fine, the run is measured.')
+    if guessed:
+        print(f'hw: from earlier runs of {a.name}: {asks(vars(a))} for {span(a.secs)}', file=sys.stderr)
+
+
+def check(a, lo, claims, total, free, now, live, me=None, held_slot=False, extending=False):
+    """Print why the ask does not fit and return True, or return False. With a held slot, only what is free right
+    now is checked: the booking was checked when it was made."""
+    ask = {x: getattr(a, x) for x in AXES}
+    presence = Presence(now)
+    cap = capacity(total, presence)
+    away = {x: max(0.0, total[x] - reserve(False)[x]) for x in AXES}
+    never = [x for x in AXES if ask[x] > away[x] + 0.05 and not held_slot]
+    lines = [f'  {SHORT[x]}: asks {num(ask[x])} {UNIT[x]}, this machine books out at most {num(away[x])}' for x in never]
+    for axis, (t, held) in ({} if held_slot else conflicts(ask, lo, lo + a.secs, claims, cap, now, me)).items():
+        limit = cap(t + 1)[axis]
+        if axis in never:
+            continue
+        if not held:
+            lines.append(f'  {SHORT[axis]}: asks {num(ask[axis])} {UNIT[axis]}, but only {num(limit)} are bookable while '
+                         f'{presence.user} is at the machine, expected from {when(t)} ({num(away[axis])} when they are away)')
+        for e, c in held:
+            late = ' (overdue)' if c.get('job') and c['end'] < now else ''
+            lines.append(f'  {SHORT[axis]}: {c["name"]} holds {num(c[axis])} of {num(limit)} {UNIT[axis]} from '
+                         f'{when(t)} until {when(e)}{late}, {who(c)}')
+    booked = bool(lines)
+    if live:
+        for axis in ('ram', 'gpu'):
+            if ask[axis] > free[axis] + 0.05:
+                lines.append(f'  {SHORT[axis]}: only {num(free[axis])} {UNIT[axis]} free right now (run `hw` to see who has it)')
+    timed = bool(lines)
+    if a.disk:
+        path = getattr(a, 'disk_path', None)
+        storage = profile().get('disk', {})
+        mount = disk_mount(path)
+        if any(str(Path(p).parent) == mount for p in storage.get('cold', [])) and not Path(mount).is_mount():
+            print(f'hw: {drive_label(mount)} is unavailable', file=sys.stderr)
+            return True
+        keep = storage.get('keep_free', 0) if mount == 'home' and not held_slot else 0
+        held = 0.0 if held_slot else promised([c for c in claims if c.get('job') or (c['name'], c['owner']) != me
+                                               or not windows(c, now, now + 1, now)], path)
+        room = disk_free(path) - keep - held
+        if a.disk > room:
+            lines.append(f'  disk: asks {num(a.disk)} GB, {num(max(0, room))} are bookable ({num(disk_free(path))} free, {num(keep)} kept free, '
+                         f'{num(held)} promised to jobs). Run `hw disk` to see what can move or go.')
+    if not lines:
+        return False
+    print(f'hw: {a.name} asks {asks(vars(a))} for {span(a.secs)} {"more " if extending else ""}from {when(lo)}, and that does not fit:')
+    print('\n'.join(lines))
+    if extending:
+        print('Add less time, message the holder, or pass --anyway.')
+        return True
+    if never:
+        print('waiting will not help: at this size it never fits on this machine.')
+    elif booked:
+        slot = first_slot(ask, lo, a.secs, claims, cap, now, me)
+        flags = ' '.join(f'--{x} {num(getattr(a, x))}' for x in AXES + ('disk',) if getattr(a, x))
+        if a.disk and getattr(a, 'disk_path', None):
+            flags += ' --disk-path ' + shlex.quote(str(a.disk_path))
+        if slot and getattr(a, 'daily', None):
+            print(f'first free slot: {when(slot)}. Pick a --daily time clear of the holders above, or book single slots with --at.')
+        elif slot:
+            print(f'first free slot: {when(slot)}. Book it: hw book {a.name} --at "{datetime.fromtimestamp(slot):%Y-%m-%d %H:%M}" '
+                  f'--for {span(a.secs)} {flags}, then start the job when it opens.')
+        else:
+            print('no free slot in the next 14 days at this size.')
+    elif timed:
+        print('when that frees up is unknown, because the use is not booked.')
+    if timed:
+        a.refused = lo, live
+    print('or shrink the ask, message the holder, or pass --anyway to share.' if timed else 'or shrink the ask, or pass --anyway.')
+    return True
+
+
+@contextlib.contextmanager
+def locked():
+    HOME.mkdir(parents=True, exist_ok=True)
+    with open(HOME / 'lock', 'w') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def new_claim(a, start, **extra):
+    c = {'id': uuid.uuid4().hex[:8], 'name': a.name, 'owner': owner(a), 'note': a.note or '', 'host': HOST,
+         'created': time.time(), 'start': start, 'end': start + a.secs, 'secs': a.secs,
+         **{x: getattr(a, x) or 0.0 for x in AXES}, 'disk': a.disk or 0.0, **extra}
+    save(c)
+    return c
+
+
+def cmd_book(a):
+    with locked():
+        return book(a)
+
+
+def book(a):
+    now = time.time()
+    for x in AXES + ('disk',):
+        if getattr(a, x) is None:
+            setattr(a, x, 0.0)
+    if not any(getattr(a, x) for x in AXES + ('disk',)):
+        sys.exit('hw: pass at least one of --gpu, --ram, --cpu, --disk')
+    if a.disk or a.disk_path:
+        a.disk_path = os.path.abspath(a.disk_path or '.')
+    total, free = machine()
+    me = owner(a)
+
+    def replaced(c):
+        return c['name'] == a.name and c['owner'] == me and not c.get('job')
+
+    claims = [c for c in load(now) if not replaced(c)]
+    extra, start, at, live = {}, now, now, False
+    if a.unit or a.pid:
+        if a.unit:
+            cg = subprocess.run(['systemctl', '--user', 'show', '-p', 'ControlGroup', '--value', a.unit],
+                                capture_output=True, text=True).stdout.strip()
+            if not cg or not cgroup_pids(cg):
+                sys.exit(f'hw: unit {a.unit} is not running')
+            extra = {'job': True, 'unit': a.unit, 'cgroup': cg}
+        else:
+            if started(a.pid) is None:
+                sys.exit(f'hw: no process {a.pid}')
+            extra = {'job': True, 'pid': a.pid, 'pidstart': started(a.pid)}
+        start = measure(extra.get('cgroup'), extra.get('pid'))['since'] or now
+        a.secs += now - start
+    elif a.daily:
+        if a.secs > 86400:
+            sys.exit('hw: a daily booking lasts 24h at most')
+        extra = {'daily': a.daily}
+        start = at = moment(a.daily)
+        cap, ask = capacity(total, Presence(now)), {x: getattr(a, x) for x in AXES}
+        at = next((lo for lo, hi in daily_spans(start, a.secs, now) if conflicts(ask, lo, hi, claims, cap, now)), start)
+    elif a.at:
+        start = at = a.at
+    else:
+        live = True
+    if not (a.unit or a.pid) and check(a, at, claims, total, free, now, live) and not a.anyway:
+        return 3
+    for c in load(now):
+        if replaced(c):
+            drop(c)
+    if a.disk_path:
+        extra['disk_path'] = a.disk_path
+    c = new_claim(a, start, **extra)
+    what = f'daily {c["daily"]} for {span(c["secs"])}' if a.daily else f'{when(c["start"])} until {when(c["end"])}'
+    print(f'hw: booked {c["name"]}: {asks(c)}, {what}')
+    return 0
+
+
+def own_slot(a, claims, now):
+    """The caller's booking that covers now under this name, with the time it has left."""
+    for c in claims:
+        if not c.get('job') and (c['name'], c['owner']) == (a.name, owner(a)):
+            for s, e in windows(c, now, now + 1, now):
+                if s <= now + 60:
+                    return {**c, '_left': e - now}
+    return None
+
+
+def cmd_run(a):
+    now = time.time()
+    if not a.cmd:
+        sys.exit('hw: nothing to run. Usage: hw run NAME [asks] -- CMD...')
+    if not shutil.which(a.cmd[0]):
+        print(f'hw: {a.cmd[0]}: command not found', file=sys.stderr)
+        return 127
+    fill(a, own_slot(a, load(now), now))
+    a.disk_path = os.path.abspath(a.disk_path or '.')
+    me = (a.name, owner(a))
+    scoped = shutil.which('systemd-run') and subprocess.run(['systemctl', '--user', 'show-environment'],
+                                                            capture_output=True).returncode == 0
+    with locked():
+        total, free = machine()
+        claims = load(now)
+        slot = own_slot(a, claims, now)
+        held = bool(slot) and a.secs <= slot['_left'] + 60 and all(slot.get(x, 0) + 0.05 >= getattr(a, x) for x in AXES + ('disk',)) \
+            and (not a.disk or disk_mount(slot.get('disk_path')) == disk_mount(a.disk_path)) \
+            and not any(c.get('job') and (c['name'], c['owner']) == me for c in claims)
+        if check(a, now, claims, total, free, now, True, me, held) and not a.anyway:
+            return 3
+        for c in claims:
+            if (c['name'], c['owner']) == me and not c.get('job') and not c.get('daily') and c['start'] < now + a.secs \
+                    and now < c['end'] <= now + a.secs + 60 and all(c[x] <= getattr(a, x) for x in AXES + ('disk',)) \
+                    and (not c['disk'] or disk_mount(c.get('disk_path')) == disk_mount(a.disk_path)):
+                drop(c)
+        c = new_claim(a, now, job=True, cmd=' '.join(a.cmd)[:200], disk_path=a.disk_path)
+        unit = f'hw-{re.sub(r"[^A-Za-z0-9_.-]", "-", a.name)}-{c["id"]}'
+        if scoped:
+            c['unit'] = unit + '.scope'
+            save(c)
+    sup = [sys.executable, str(Path(__file__).resolve()), '_sup', c['id'], '--'] + a.cmd
+    if scoped:
+        sup = ['systemd-run', '--user', '--scope', '--quiet', '--unit', unit, '-p', f'CPUWeight={20 if a.low else 100}', '--'] + sup
+    if not a.bg:
+        try:
+            return subprocess.call(sup)
+        except KeyboardInterrupt:
+            return 130
+    LOGS.mkdir(parents=True, exist_ok=True)
+    log = LOGS / f'{unit}.log'
+    with open(log, 'ab') as out:
+        subprocess.Popen(sup, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+    stop = f'systemctl --user stop {c["unit"]}' if c.get('unit') else 'kill its process'
+    print(f'hw: started {a.name} in the background: {asks(c)} until {when(c["end"])}. Output: {log}. Stop: {stop}.')
+    return 0
+
+
+def cmd_sup(a):
+    path = CLAIMS / f'{a.id}.json'
+
+    def claim():
+        return json.loads(path.read_text())
+
+    try:
+        c = claim()
+    except (OSError, ValueError):
+        print('hw: the booking was dropped before the job started, so nothing was run.', file=sys.stderr)
+        return 1
+    patience = 300 if c.get('disk') else 20
+    base = folder_gb(c['disk_path'], patience)
+    try:
+        child = subprocess.Popen(a.cmd)
+    except OSError as e:
+        drop(c)
+        print(f'hw: could not start {c["name"]}: {e}', file=sys.stderr)
+        return 127
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, lambda n, _: child.send_signal(n))
+    cgroup = read('/proc/self/cgroup').strip().split('::', 1)[1] if c.get('unit') else None
+    mark = {'cgroup': cgroup, 'pid': child.pid, 'pidstart': started(child.pid)}
+    c.update(mark)
+    with locked(), contextlib.suppress(OSError, ValueError):
+        c = {**claim(), **mark}
+        save(c)
+
+    def written():
+        size = folder_gb(c['disk_path'], patience) if base is not None else None
+        return max(0.0, size - base) if size is not None else 0.0
+
+    t0, peak, last, wait, sized = time.time(), {'gpu': 0.0, 'ram': 0.0}, {}, 0.5, time.time()
+    while True:
+        try:
+            code = child.wait(timeout=wait)
+            break
+        except subprocess.TimeoutExpired:
+            wait = min(10, wait * 2)
+            with contextlib.suppress(OSError, ValueError):
+                c = claim()
+            last = usage(c)
+            peak = {'gpu': max(peak['gpu'], last['gpu']), 'ram': max(peak['ram'], last['ram'])}
+            if c.get('disk') and base is not None and time.time() - sized > DISK_EVERY:
+                sized = time.time()
+                grown = written()
+                with contextlib.suppress(OSError, ValueError), locked():
+                    save({**claim(), 'written': grown})
+    secs = time.time() - t0
+    grown, kept = written(), False
+    with locked():
+        current = None
+        with contextlib.suppress(OSError, ValueError):
+            current = claim()
+            c = current
+        left = set(cgroup_pids(cgroup)) if cgroup else set()
+        left.update(tracked_pids({**c, 'pid': None}))
+        left.discard(os.getpid())
+        if current and left:
+            save({**c, 'pid': None, 'pidstart': None, 'written': grown})
+            kept = True
+        elif current:
+            drop(c)
+    if left:
+        print(f'hw: the command of {c["name"]} ended with exit {code}, but {len(left)} of its processes still run. '
+              + (f'The booking stays until they exit; drop it sooner with `hw done {c["name"]}`.' if kept else
+                 'Its booking was dropped, so they run unbooked.'), file=sys.stderr)
+        return code if code >= 0 else 128 - code
+    if c.get('cgroup'):
+        if not last:
+            peak['ram'] = int(read(f'{CGROOT}{c["cgroup"]}/memory.peak', '0') or 0) / GIB
+        last = {**last, 'cpu_secs': measure(c['cgroup'])['cpu_secs']}
+    used = {'gpu': round(peak['gpu'], 2), 'ram': round(peak['ram'], 2),
+            'cpu': round(last.get('cpu_secs', 0) / max(secs, 1), 2), 'disk': round(grown, 2)}
+    row = {'name': c['name'], 'owner': c['owner'], 'host': HOST, 'start': t0, 'secs': round(secs), 'exit': code,
+           **used, 'asked': {x: c.get(x, 0) for x in AXES + ('disk',)}, 'asked_secs': c['secs']}
+    if c.get('disk') or used['disk']:
+        row['disk_mount'] = disk_mount(c['disk_path'])
+    HOME.mkdir(parents=True, exist_ok=True)
+    with open(HISTORY, 'a') as f:
+        f.write(json.dumps(row) + '\n')
+    parts = [f'{num(used["cpu"])} of {num(c["cpu"])} cores on average', f'peak {num(used["ram"])} of {num(c["ram"])} GB RAM',
+             f'peak {num(used["gpu"])} of {num(c["gpu"])} GB GPU'] + (
+        [f'{num(used["disk"])} of {num(c["disk"])} GB written'] if c.get('disk') or used['disk'] >= 1 else [])
+    print(f'hw: {c["name"]} ran {span(secs)} (asked {span(c["secs"])}), exit {code}. Used and asked: ' + ', '.join(parts),
+          file=sys.stderr)
+    return code if code >= 0 else 128 - code
+
+
+def find(a, now):
+    """The caller's own claims with this name."""
+    hits = [c for c in load(now) if c['name'] == a.name]
+    if not hits:
+        sys.exit(f'hw: nothing booked as {a.name!r}')
+    mine = [c for c in hits if c['owner'] == owner(a)]
+    if not mine:
+        sys.exit(f'hw: {a.name!r} belongs to {", ".join(sorted({c["owner"] for c in hits}))}, not to you. To act on it anyway, '
+                 'pass --owner with that name.')
+    return mine
+
+
+def cmd_attach(a):
+    with locked():
+        now = time.time()
+        mine = find(a, now)
+        jobs = [c for c in mine if c.get('job')]
+        targets = jobs or [c for c in mine if not c.get('daily') and c['start'] <= now]
+        if len(targets) > 1:
+            sys.exit('hw: multiple matching claims, attach needs one active booking')
+        if not targets or (jobs and '_use' not in targets[0]):
+            sys.exit('hw: attach needs a running job or an active one-off booking')
+        c = targets[0]
+        roots = live_roots(c) if 'roots' in c else {}
+        for pid in a.pid:
+            stamp = process_stamp(pid)
+            if not stamp:
+                sys.exit(f'hw: no live process {pid}')
+            roots[str(pid)] = stamp
+        save({**c, 'job': True, 'roots': roots})
+        print(f'hw: tracking {a.name} under PIDs {", ".join(roots)}')
+    return 0
+
+
+def cmd_done(a):
+    with locked():
+        for c in find(a, time.time()):
+            drop(c)
+            print(f'hw: dropped {c["name"]}' + (' (its job keeps running)' if c.get('job') else ''))
+    return 0
+
+
+def cmd_extend(a):
+    with locked():
+        return extend(a)
+
+
+def extend(a):
+    now = time.time()
+    total, free = machine()
+    claims = load(now)
+    mine = find(a, now)
+    for c in [c for c in mine if c.get('job')] or mine:
+        rest = [x for x in claims if x['id'] != c['id'] and x not in mine]
+        if c.get('daily'):
+            if c['secs'] + a.secs > 86400:
+                sys.exit('hw: a daily booking lasts 24h at most')
+            new = {'secs': c['secs'] + a.secs}
+            cap = capacity(total, Presence(now))
+            tails = [(max(t, now), t + a.secs) for t in (moment(c['daily']) + d * 86400 + c['secs'] for d in range(-1, 14))
+                     if t + a.secs > now]
+            lo, hi = next(((lo, hi) for lo, hi in tails if conflicts(c, lo, hi, rest, cap, now)), (None, None))
+        else:
+            lo = max(c['end'], now)
+            hi = lo + a.secs
+            new = {'end': hi, 'secs': hi - c['start']}
+        added = argparse.Namespace(name=c['name'], secs=(hi or 0) - (lo or 0), disk=0, **{x: c[x] for x in AXES})
+        if lo is not None and check(added, lo, rest, total, free, now, False, extending=True):
+            if not c.get('job') and not a.anyway:
+                return 3
+            if c.get('job'):
+                print('hw: recorded anyway, because hw does not stop a running job. Tell the holders named above.')
+        save({**c, **new})
+        c.update(new)
+        print(f'hw: {c["name"]} now ' + (f'daily {c["daily"]} for {span(c["secs"])}' if c.get('daily')
+                                         else f'{when(c["start"])} until {when(c["end"])}'))
+    return 0
+
+
+def cmd_log(a):
+    rows = history(a.name)[-a.n:]
+    if not rows:
+        print('hw: no runs recorded' + (f' for {a.name!r}' if a.name else ''))
+    for r in rows:
+        print(f'{when(r["start"])}  {r["name"]}  {span(r["secs"])} (asked {span(r["asked_secs"])})  exit {r["exit"]}  '
+              + '  '.join(f'{x} {num(r.get(x, 0))}/{num(r["asked"].get(x, 0))}' for x in AXES + ('disk',)
+                          if x != 'disk' or r["asked"].get(x) or r.get(x))
+              + (f' on {drive_label(r["disk_mount"])}' if r.get('disk_mount') else ''))
+    return 0
+
+
+def unbooked(claims):
+    known = {c['cgroup'] for c in claims if c.get('cgroup')}
+    known_pids = {p for c in claims for p in tracked_pids(c)}
+    now, out = time.time(), []
+    for f in glob.glob(f'{CGROOT}/user.slice/user-{os.getuid()}.slice/**/cgroup.procs', recursive=True):
+        cg = os.path.dirname(f)[len(CGROOT):]
+        pids = [int(x) for x in read(f).split()]
+        if not pids or cg in known or any(cg.startswith(k + '/') for k in known):
+            continue
+        members = set(cgroup_pids(cg))
+        if members & known_pids or any(k.startswith(cg + '/') for k in known):
+            remaining = set(pids) - known_pids
+            if not remaining:
+                continue
+            u = measure(pids=remaining)
+        else:
+            u = measure(cg, pids=members)
+        cores = u['cpu_secs'] / max(now - (u['since'] or now), 60)
+        if u['gpu'] >= UNBOOKED['gpu'] or u['ram'] >= UNBOOKED['ram'] or cores >= UNBOOKED['cpu']:
+            out.append((os.path.basename(cg), u, cores))
+    return out
+
+
+def job_use(c, now):
+    """A running job's use: gpu and ram in GB now, cores on average since it started, disk written in GB."""
+    u = c.get('_use') or {}
+    use = {'gpu': u.get('gpu', 0.0), 'ram': u.get('ram', 0.0), 'written': c.get('written', 0.0),
+           'cpu': u.get('cpu_secs', 0) / max(now - (u.get('since') or now), 60)}
+    use['over_ask'] = use['gpu'] > c['gpu'] + 0.5 or use['ram'] > c['ram'] * 1.2 + 1
+    use['overdue'] = c['end'] < now
+    return use
+
+
+def changed_text(c):
+    """'  changed by NAME WHEN, was ...' for a claim someone else edited, else ''."""
+    ch = c.get('changed')
+    if not ch:
+        return ''
+    was, parts = ch.get('was', {}), []
+    if c.get('daily') and not was.get('daily') and 'start' in was:
+        parts.append(f'once {when(was["start"])} for {span(was.get("secs", 0))}')
+    elif c.get('daily'):
+        if (was.get('daily'), was.get('secs')) != (c['daily'], c['secs']):
+            parts.append(f'{was.get("daily")} for {span(was.get("secs", 0))}')
+    elif was.get('daily'):
+        parts.append(f'daily {was["daily"]} for {span(was.get("secs", 0))}')
+    elif c.get('job'):
+        if was.get('end') != c['end']:
+            parts.append(f'until {when(was.get("end", 0))}')
+    elif (was.get('start'), was.get('secs')) != (c['start'], c['secs']):
+        parts.append(f'{when(was.get("start", 0))} for {span(was.get("secs", 0))}')
+    parts += [f'{num(was.get(x, 0))} {LABEL.get(x, "GB disk")}' for x in AXES + ('disk',) if was.get(x, 0) != c.get(x, 0)]
+    if 'disk_path' in was and was['disk_path'] != c.get('disk_path'):
+        parts.append(f'disk on {drive_label(disk_mount(was["disk_path"]))}')
+    return f'  changed by {ch["by"]} {when(ch["at"])}' + (', was ' + ', '.join(parts) if parts else '')
+
+
+def print_machine(s, here=True):
+    """One machine's state as text. Another machine's is shorter: disk I/O only when it stalls."""
+    total, free, drives, home, presence = s['total'], s['free'], s['drives'], s['disk'], s['presence']
+    gpu = f', {num(free["gpu"])} of {num(total["gpu"])} GB GPU' if total['gpu'] else ', no GPU'
+    low = (' LOW, run `hw disk`' if here else ' LOW') if home['low'] else ''
+    print(f'{"" if here else "other machine "}{s["host"]} free now: {num(free["cpu"])} of {num(total["cpu"])} cores, '
+          f'{num(free["ram"])} of {num(total["ram"])} GB RAM'
+          f'{gpu}, {home["free"]:.0f} GB {home["label"]} ({num(home["keep_free"])} kept free, {num(home["promised"])} promised){low}')
+    for key, d in drives.items():
+        if key != 'disk':
+            status = 'unavailable' if d.get('offline') else f'{d["free"]:.0f} GB free, {num(d["promised"])} promised'
+            print(f'  {d["label"]}: {status}')
+    if here or (s['live'].get('io_pressure') or {}).get('high'):
+        print_io(drives, s['live'])
+    if not here:
+        room = {x: max(0.0, s['timeline'][x][0]['ceiling'] - s['timeline'][x][0]['booked']) for x in AXES if total[x]}
+        room.update({x: min(room[x], free[x]) for x in room if x != 'cpu'})
+        print('  bookable now: ' + ', '.join(f'{num(v)} {LABEL[x]}' for x, v in room.items()))
+    if presence['user'] and total['gpu']:
+        cap, away = s['timeline']['gpu'][0]['ceiling'], presence['bookable_away']['gpu']
+        state = 'at the machine' if presence['here'] else 'away'
+        usual_away = presence['away_today'] or 'no usual hours in the next day'
+        print(f'  bookable GPU: {num(cap)} GB now ({presence["user"]} is {state}), {num(away)} GB while away, usually {usual_away}')
+
+    def drive(c):
+        return drives[c['disk_target']]['label'] if c['disk_target'] in drives else c['disk_mount']
+
+    def tail(c):
+        return who(c) + (f'  {c["changed_text"]}' if c['changed_text'] else '')
+
+    for c in s['claims']:
+        if not c.get('job'):
+            continue
+        u = c['use']
+        use = '  '.join(f'{x} {num(u[x])}/{num(c[x])}' for x in ('gpu', 'ram', 'cpu') if c[x] or u[x] >= UNBOOKED[x])
+        if c.get('disk'):
+            use += f'  disk {num(u["written"])}/{num(c["disk"])} on {drive(c)}'
+        over = '  OVER ITS ASK' if c['over_ask'] else ''
+        late = 'OVERDUE since' if c['overdue'] else 'until'
+        print(f'  running  {c["name"]}  {use} (used/asked){over}  {late} {when(c["end"])}  {tail(c)}')
+    for u in s['unbooked']:
+        use = '  '.join(f'{x} {num(u[x])}' for x in ('gpu', 'ram', 'cpu') if u[x] >= 0.5)
+        print(f'  running  {u["name"]}  {use}  NOT BOOKED, since {when(u["since"])}')
+    for c in s['claims']:
+        if not c.get('job'):
+            at = f'daily {c["daily"]} for {span(c["secs"])}' if c.get('daily') else f'{when(c["start"])} until {when(c["end"])}'
+            print(f'  booked   {c["name"]}  {asks(c, drive(c))}  {at}  {tail(c)}')
+
+
+def cmd_status(a):
+    as_json = getattr(a, 'json', False)
+    hours = a.hours if as_json else 1
+    peers = ask_peers(max(1.0, min(hours, 336.0)))
+    state = machine_state(hours)
+    if as_json:
+        print(json.dumps({**state, 'others': peers()}))
+        return 0
+    print_machine(state)
+    for name, other in peers().items():
+        fits = machines().get(name, {}).get('fits')
+        if 'error' not in other:
+            text = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(text):
+                    print_machine(other, here=False)
+                print(text.getvalue(), end='')
+            except Exception:
+                other = {'error': 'broken answer'}
+        if 'error' in other:
+            print(f'other machine {name}: {other["error"]}, so its load is unknown.')
+        if fits:
+            print(f'  good for: {fits}')
+    return 0
+
+
+def folders(fresh):
+    cache = HOME / 'du.json'
+    with contextlib.suppress(OSError, ValueError):
+        data = json.loads(cache.read_text())
+        if not fresh and time.time() - data['at'] < DU_MAX_AGE:
+            return data
+    home = Path.home()
+    paths = [p for p in list(home.iterdir()) + list((home / 'Projects').glob('*')) if p.name != 'Projects' and not p.is_symlink()]
+    out = subprocess.run(['du', '-sx', '--block-size=1M'] + [str(p) for p in paths], capture_output=True, text=True).stdout
+    rows = sorted(((int(l.split('\t')[0]) / 1024, os.path.relpath(l.split('\t')[1], home)) for l in out.splitlines() if '\t' in l),
+                  reverse=True)
+    data = {'at': time.time(), 'rows': [r for r in rows if r[0] >= 1][:12]}
+    HOME.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps(data))
+    return data
+
+
+def cmd_disk(a):
+    now = time.time()
+    conf, claims = profile().get('disk', {}), load(now)
+    drives = drive_states(conf, claims)
+    home = drives['disk']
+    print(f'{HOST} {home["label"]}: {home["free"]:.0f} of {home["total"]:.0f} GB free, {num(home["keep_free"])} kept free, '
+          f'{num(home["promised"])} promised to booked jobs')
+    print_io(drives, disk_io(drives))
+    data = folders(a.fresh)
+    print(f'biggest folders under ~ (GB, measured {span(max(0, now - data["at"]))} ago): '
+          + ', '.join(f'{path} {size:.0f}' for size, path in data['rows']))
+    for key, path in drive_paths(conf).items():
+        if key == 'disk':
+            continue
+        d = drives[key]
+        ready = not d.get('offline') and os.access(path, os.W_OK)
+        room = f'{d["free"]:.0f} GB free, {num(d["promised"])} promised' if ready else 'unavailable'
+        print(f'{d["label"]} for cold files: {path}/<project>/ ({room})')
+    if conf.get('advice'):
+        print(conf['advice'])
+    return 0
+
+
+def cmd_sample(a):
+    """One line of what the machine and its user are doing, for working out the user's real hours later."""
+    user = profile().get('user')
+    sid = seat_session(user) if user else None
+    hints = {}
+    if sid:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            out = subprocess.run(['loginctl', 'show-session', sid, '-p', 'IdleHint', '-p', 'LockedHint'],
+                                 capture_output=True, text=True, timeout=5).stdout
+            hints = dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
+    screens = [read(f).strip() for f in glob.glob('/sys/class/drm/card*-*/dpms')
+               if read(os.path.dirname(f) + '/enabled').strip() == 'enabled']
+    total, free = machine()
+    mine = vram([int(p) for p in os.listdir('/proc') if p.isdigit()])
+    drives = drive_states(profile().get('disk', {}))
+    row = {'t': round(time.time()), 'seat': bool(sid), 'idle': hints.get('IdleHint') == 'yes',
+           'locked': hints.get('LockedHint') == 'yes', 'screen_on': 'On' in screens,
+           'gpu_used': round(total['gpu'] - free['gpu'], 2), 'gpu_agents': round(mine, 2),
+           'load': round(os.getloadavg()[1], 2), 'ram_free': round(free['ram'], 1), 'disk_free': round(drives['disk']['free'], 1)}
+    row.update(disk_io(drives))
+    row['drive_free'] = {d['mount']: round(d['free'], 1) for key, d in drives.items() if key != 'disk' and not d.get('offline')}
+    HOME.mkdir(parents=True, exist_ok=True)
+    with open(HOME / 'samples.jsonl', 'a') as f:
+        f.write(json.dumps(row) + '\n')
+    return 0
+
+
+def timeline(claims, cap, total, lo, hi, now, drives=None):
+    """Booked totals per resource over [lo, hi) as merged segments, with the bookable ceiling and the hardware total.
+    Each drive has its own available space and outstanding writes."""
+    spans = [(s, e, c) for c in claims for s, e in windows(c, lo, hi, now)]
+    points = {lo} | {t for s, e, _ in spans for t in (s, e) if lo < t < hi} | set(hours(lo, hi))
+    points |= {t for t in getattr(cap, 'edges', ()) if lo < t < hi}
+    ts = sorted(points) + [hi]
+    disks = {k: d for k, d in (drives or {}).items() if not d.get('offline')}
+    out = {a: [] for a in (*AXES, *disks)}
+    for t0, t1 in zip(ts, ts[1:]):
+        held, limit = [c for s, e, c in spans if s <= t0 < e], cap(t0 + 1)
+        rows = {a: (sum(map(max, grouped(held, a).values())), limit[a], total[a]) for a in AXES}
+        for key, d in disks.items():
+            left = [{**c, 'disk': max(0.0, c.get('disk', 0) - c.get('written', 0))}
+                    for c in held if c['disk_target'] == key]
+            rows[key] = (sum(map(max, grouped(left, 'disk').values())), max(0.0, d['free'] - d['keep_free']), d['free'])
+        for a, (booked, ceiling, hard) in rows.items():
+            seg = {'start': t0, 'end': t1, 'booked': round(booked, 3), 'ceiling': round(ceiling, 3), 'total': round(hard, 3)}
+            last = out[a][-1] if out[a] else None
+            if last and all(last[k] == seg[k] for k in ('booked', 'ceiling', 'total')):
+                last['end'] = t1
+            else:
+                out[a].append(seg)
+    return out
+
+
+def sample_rows(keep=None):
+    try:
+        with (HOME / 'samples.jsonl').open('rb') as f:
+            for line in deque(f, keep) if keep else f:
+                with contextlib.suppress(ValueError):
+                    row = json.loads(line)
+                    if isinstance(row, dict) and isinstance(row.get('t'), (int, float)):
+                        yield row
+    except FileNotFoundError:
+        return
+    except OSError:
+        if keep is None:
+            raise
+
+
+def run_state(r):
+    return {'name': r['name'], 'owner': r.get('owner'), 'start': r['start'], 'end': r['start'] + r['secs'], 'secs': r['secs'],
+            'exit': r['exit'], 'used': {x: r.get(x, 0) for x in AXES + ('disk',)}, 'asked': r.get('asked', {}),
+            'asked_secs': r.get('asked_secs'), 'disk_mount': r.get('disk_mount')}
+
+
+def usage_history(start, end):
+    fields = ('t', 'load', 'ram_free', 'gpu_used', 'gpu_agents', 'disk_free', 'drive_free', 'drive_io', 'io_pressure')
+    samples, runs, oldest = [], [], None
+    for row in sample_rows():
+        t = row['t']
+        if oldest is None or t < oldest:
+            oldest = t
+        if start <= t < end:
+            samples.append({k: row[k] for k in fields if k in row})
+    for r in history():
+        t = r['start']
+        if oldest is None or t < oldest:
+            oldest = t
+        if t < end and (t >= start or t + r['secs'] > start):
+            runs.append(run_state(r))
+    return {'host': HOST, 'oldest': oldest, 'samples': samples, 'runs': runs}
+
+
+def machine_state(hours=72, now=None):
+    """The machine's whole state as plain data, for `hw`, `hw status --json` and `hw web`. Times are epoch seconds,
+    amounts GB or cores."""
+    now = now or time.time()
+    hi = now + max(1.0, min(float(hours), 14 * 24.0)) * 3600
+    total, free = machine()
+    with locked():
+        claims = load(now)
+    conf = profile()
+    presence = Presence(now)
+    cap = capacity(total, presence)
+    storage = conf.get('disk', {})
+    drives = drive_states(storage, claims)
+    targets = {d['mount']: k for k, d in drives.items()}
+    out = []
+    for c in claims:
+        row = {k: v for k, v in c.items() if not k.startswith('_')}
+        row.setdefault('disk', 0.0)
+        row['disk_mount'] = disk_mount(c.get('disk_path'))
+        row['disk_target'] = targets.get(row['disk_mount'], 'other')
+        row['kind'] = 'job' if c.get('job') else 'daily' if c.get('daily') else 'booking'
+        row['windows'] = [list(w) for w in windows(c, now, hi, now)]
+        row['changed_text'] = changed_text(c).strip()
+        if c.get('job'):
+            u = job_use(c, now)
+            row['use'] = {x: round(u[x], 3) for x in ('cpu', 'ram', 'gpu', 'written')}
+            row['over_ask'], row['overdue'] = u['over_ask'], u['overdue']
+        out.append(row)
+    return {
+        'host': HOST, 'now': now, 'utc_offset': datetime.fromtimestamp(now).astimezone().utcoffset().total_seconds(),
+        'horizon': [now, hi], 'fits': conf.get('fits', ''), 'total': total, 'free': free,
+        'live': {**disk_io(drives), 'load': os.getloadavg()[0], 'ram_free': free['ram'], 'gpu_used': total['gpu'] - free['gpu'],
+                 'gpu_agents': vram([int(p) for p in os.listdir('/proc') if p.isdigit()])},
+        'disk': drives['disk'], 'drives': drives,
+        'presence': {'user': presence.user, 'here': presence.online(now) if presence.user else None,
+                     'usual_online': conf.get('usual_online', []), 'away_today': presence.offline_today() if presence.user else '',
+                     'bookable_away': {x: max(0.0, total[x] - reserve(False)[x]) for x in AXES}},
+        'timeline': timeline(out, cap, total, now, hi, now, drives),
+        'claims': out,
+        'unbooked': [{'name': n, 'gpu': u['gpu'], 'ram': u['ram'], 'cpu': cores, 'since': u['since']} for n, u, cores in unbooked(claims)],
+        'runs': [run_state(r) for r in history()[-50:]],
+        'samples': [r for r in sample_rows(400) if r['t'] > now - 32 * 3600],
+    }
+
+
+class Refused(Exception):
+    """An admin edit with bad input. code is the HTTP status that fits."""
+
+    def __init__(self, text, code=400):
+        super().__init__(text)
+        self.code = code
+
+
+KEPT = ('name', 'owner', 'note', 'start', 'end', 'secs', 'daily', 'cpu', 'ram', 'gpu', 'disk', 'disk_path', 'changed')
+YEAR = 366 * 86400
+
+
+def web_owner():
+    return next((m['user'] for m in machines().values() if m.get('user')), 'owner')
+
+
+def number(body, key):
+    v = body[key]
+    try:
+        v = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else math.nan
+    except OverflowError:
+        v = math.inf
+    if not math.isfinite(v) or v < 0:
+        raise Refused(f'{key} must be a number, zero or more')
+    return v
+
+
+def shape(c, body, now):
+    """Apply start, daily, secs and amounts from body to c and check the result."""
+    for k in body:
+        if k not in ('id', 'name', 'note', 'start', 'daily', 'secs', 'disk_target') + AXES + ('disk',):
+            raise Refused(f'unknown field {k!r}')
+    if 'disk_target' in body:
+        if c.get('job'):
+            raise Refused('a running job cannot change drives')
+        key = body['disk_target']
+        conf = profile().get('disk', {})
+        paths = drive_paths(conf)
+        if not isinstance(key, str) or key not in paths or drive_states(conf)[key].get('offline'):
+            raise Refused('unknown or unavailable drive')
+        if key == 'disk':
+            c.pop('disk_path', None)
+        elif disk_mount(c.get('disk_path')) != disk_mount(paths[key]):
+            c['disk_path'] = str(paths[key])
+    secs = c['secs']
+    if 'secs' in body:
+        c['secs'] = number(body, 'secs')
+    for x in AXES + ('disk',):
+        if x in body:
+            c[x] = number(body, x)
+            if c[x] > 1e6:
+                raise Refused(f'{x} is over 1000000')
+    if c['secs'] < 60:
+        raise Refused('a booking lasts one minute at least')
+    if not any(c.get(x) for x in AXES + ('disk',)):
+        raise Refused('all amounts are zero: book at least one of cpu, ram, gpu, disk')
+    if c.get('daily'):
+        if c['secs'] > 86400:
+            raise Refused('a daily booking lasts 24h at most')
+        if 'daily' in body:
+            c['start'] = moment(c['daily'])
+    c['end'] = c['start'] + c['secs']
+    if not c.get('daily') and ('start' in body or 'secs' in body) and max(abs(c['start'] - now), abs(c['end'] - now)) > YEAR:
+        raise Refused('start and end must lie within a year of now')
+    if c.get('job') and c['secs'] != secs and c['end'] < now:
+        raise Refused("a running job's end cannot be set before now")
+    if not c.get('job') and not c.get('daily') and c['end'] <= now:
+        raise Refused('the booking would end before now; drop it instead')
+    return c
+
+
+def daily_time(body):
+    if not isinstance(body['daily'], str):
+        raise Refused('daily must be a time as HH:MM')
+    try:
+        return clock(body['daily'])
+    except argparse.ArgumentTypeError as e:
+        raise Refused(str(e))
+
+
+def claim_by_id(cid, now):
+    c = next((c for c in load(now) if c['id'] == cid), None)
+    if not c:
+        raise Refused(f'no booking with id {cid!r} on {HOST}', 404)
+    return {k: v for k, v in c.items() if not k.startswith('_')}
+
+
+def named(body, by, claims, own=None):
+    """Name and note from body, checked for a booking of `by`; `own` is the id of the booking being renamed."""
+    out = {}
+    if 'name' in body:
+        name = body['name']
+        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}', name):
+            raise Refused('name must be 1 to 64 letters, digits, dots, dashes or underscores')
+        if any(c['name'] == name and c['owner'] == by and not c.get('job') and c['id'] != own for c in claims):
+            raise Refused(f'{by} already has a booking named {name} on {HOST}: change that one or pick another name', 409)
+        out['name'] = name
+    if 'note' in body:
+        if not isinstance(body['note'], str) or len(body['note']) > 300:
+            raise Refused('note must be text, 300 characters at most')
+        out['note'] = body['note']
+    return out
+
+
+def admin_change(cid, body, by):
+    """Change start (or the daily time), length and amounts of any claim. Never refused for lack of room.
+    Returns (before, after)."""
+    with locked():
+        now = time.time()
+        before = claim_by_id(cid, now)
+        c = dict(before)
+        if 'daily' in body:
+            if c.get('job'):
+                raise Refused('a running job has no daily time')
+            if body['daily'] is None:
+                if c.get('daily') and 'start' not in body:
+                    raise Refused('give start to make a daily booking one-off')
+                c.pop('daily', None)
+            elif 'start' in body:
+                raise Refused('give start or daily, not both')
+            else:
+                c['daily'] = daily_time(body)
+        if 'start' in body:
+            start = number(body, 'start')
+            if c.get('job'):
+                if abs(start - c['start']) > 1:
+                    raise Refused("a running job's start is a fact and cannot move")
+            elif c.get('daily'):
+                raise Refused('a daily booking moves by its daily time (HH:MM), not by start')
+            else:
+                c['start'] = start
+        if 'name' in body or 'note' in body:
+            if c['owner'] != by or c.get('job'):
+                raise Refused('only your own bookings can be renamed or have their note changed')
+            c.update(named(body, by, load(now), c['id']))
+        c = shape(c, body, now)
+        if all(c.get(k) == before.get(k) for k in KEPT):
+            return before, before
+        if c['owner'] != by:
+            first = (before.get('changed') or {}).get('was') or {k: before.get(k) for k in KEPT if k not in ('name', 'owner', 'note', 'changed')}
+            c['changed'] = {'by': by, 'at': now, 'was': first}
+        save(c)
+        return before, c
+
+
+def admin_add(body, by):
+    """A new booking owned by `by`. Returns (None, after)."""
+    with locked():
+        now = time.time()
+        claims = load(now)
+        if body.get('name') is None:
+            base = re.sub(r'[^A-Za-z0-9_.-]', '-', by) or 'owner'
+            body = {**body, 'name': next(f'{base}-{n}' for n in range(1, 10000) if not any(c['name'] == f'{base}-{n}' for c in claims))}
+        given = named({'note': '', **body}, by, claims)
+        name, note = given['name'], given['note']
+        if 'start' in body and 'daily' in body:
+            raise Refused('give start or daily, not both')
+        if 'secs' not in body:
+            raise Refused('secs (the length in seconds) is missing')
+        c = {'id': uuid.uuid4().hex[:8], 'name': name, 'owner': by, 'note': note, 'host': HOST, 'created': now,
+             'start': number(body, 'start') if 'start' in body else now, 'secs': 0.0, **{x: 0.0 for x in AXES}, 'disk': 0.0}
+        if 'daily' in body:
+            c['daily'] = daily_time(body)
+        c = shape(c, body, now)
+        save(c)
+        return None, c
+
+
+def admin_drop(cid):
+    """Drop any claim; a running job keeps running. Returns (before, None)."""
+    with locked():
+        before = claim_by_id(cid, time.time())
+        drop(before)
+        return before, None
+
+
+def admin_undo(before, after):
+    """Put a claim back as it was before an admin edit, unless it changed again since. Returns the restored claim
+    or None."""
+    c = before or after
+    path = CLAIMS / f'{c["id"]}.json'
+    with locked():
+        try:
+            current = json.loads(path.read_text())
+        except (OSError, ValueError):
+            current = None
+        same = current is None if after is None else current is not None and all(current.get(k) == after.get(k) for k in KEPT)
+        if not same:
+            raise Refused(f'{c["name"]} changed again since, so the last change was not undone', 409)
+        if before is None:
+            drop(after)
+            return None
+        if after is None:
+            now = time.time()
+            gone = bool(before.get('cgroup') or before.get('pid') or before.get('roots')) and not usage(before)['alive']
+            if gone or not before.get('job') and not before.get('daily') and before['end'] < now:
+                raise Refused(f'{c["name"]} has ended since, so the drop was not undone', 409)
+            if not c.get('job') and any(x['name'] == c['name'] and x['owner'] == c['owner'] and not x.get('job') for x in load(now)):
+                raise Refused(f'{c["owner"]} booked {c["name"]} again since, so the drop was not undone', 409)
+        elif before['name'] != after['name'] and any(x['name'] == before['name'] and x['owner'] == before['owner']
+                                                     and not x.get('job') and x['id'] != c['id'] for x in load(time.time())):
+            raise Refused(f'{before["owner"]} booked {before["name"]} again since, so the rename was not undone', 409)
+        restored = dict(current or before)
+        for k in KEPT:
+            if k in before:
+                restored[k] = before[k]
+            else:
+                restored.pop(k, None)
+        save(restored)
+        return restored
+
+
+def cmd_web(a):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('hw_web', Path(__file__).resolve().parent / 'web' / 'server.py')
+    web = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(web)
+    return web.main(sys.modules[__name__], a.bind, a.port)
+
+
+def amount(text):
+    try:
+        value = float(text)
+    except ValueError:
+        value = -1
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f'bad amount {text!r}: use a number, zero or more')
+    return value
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ('help', '-h', '--help'):
+        print(__doc__.strip())
+        return 0
+    ap = argparse.ArgumentParser(prog='hw', add_help=False)
+    sub = ap.add_subparsers(dest='verb')
+
+    def asks_for(p, need_for):
+        p.add_argument('name')
+        p.add_argument('--gpu', type=amount)
+        p.add_argument('--ram', type=amount)
+        p.add_argument('--cpu', type=amount)
+        p.add_argument('--disk', type=amount, metavar='GB',
+                       help='peak extra space needed at the destination, including temporary copies. Exclude space freed. '
+                            'Use 0 to override an earlier estimate.')
+        p.add_argument('--for', dest='secs', type=duration, required=need_for, metavar='DUR', help='duration such as 90m or 2h')
+        p.add_argument('--disk-path', metavar='DIR',
+                       help='folder that grows. For a move between drives, book the copy on the receiving drive. '
+                            'Deletes and same-drive renames need no disk booking.')
+        p.add_argument('--owner')
+        p.add_argument('--note')
+        p.add_argument('--anyway', action='store_true')
+
+    p = sub.add_parser('status')
+    p.add_argument('--json', action='store_true')
+    p.add_argument('--hours', type=float, default=72)
+    p = sub.add_parser('run')
+    asks_for(p, False)
+    p.add_argument('--bg', action='store_true')
+    p.add_argument('--low', action='store_true')
+    p = sub.add_parser('book')
+    asks_for(p, True)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument('--at', type=moment)
+    g.add_argument('--daily', type=clock)
+    g.add_argument('--unit')
+    g.add_argument('--pid', type=int)
+    p = sub.add_parser('attach')
+    p.add_argument('name')
+    p.add_argument('--pid', type=int, action='append', required=True)
+    p.add_argument('--owner')
+    p = sub.add_parser('extend')
+    p.add_argument('name')
+    p.add_argument('--for', dest='secs', type=duration, required=True)
+    p.add_argument('--owner')
+    p.add_argument('--anyway', action='store_true')
+    p = sub.add_parser('done')
+    p.add_argument('name')
+    p.add_argument('--owner')
+    p = sub.add_parser('log')
+    p.add_argument('name', nargs='?')
+    p.add_argument('-n', type=int, default=8)
+    sub.add_parser('disk').add_argument('--fresh', action='store_true')
+    sub.add_parser('sample')
+    p = sub.add_parser('web')
+    p.add_argument('--bind')
+    p.add_argument('--port', type=int, default=WEB_PORT)
+    p = sub.add_parser('_sup')
+    p.add_argument('id')
+    argv = sys.argv[1:]
+    cut = argv.index('--') if '--' in argv else len(argv)
+    a = ap.parse_args(argv[:cut])
+    a.cmd = argv[cut + 1:]
+    if MACHINES.exists() and not machines():
+        print(f'hw: {MACHINES} is empty or not valid JSON, so its settings are ignored.', file=sys.stderr)
+    if machines() and HOST not in machines() and a.verb != '_sup':
+        print(f'hw: no settings for host {HOST!r} in {MACHINES}: nothing is kept back for the desktop or the disk.', file=sys.stderr)
+    code = {'run': cmd_run, 'book': cmd_book, 'attach': cmd_attach, 'extend': cmd_extend, 'done': cmd_done, 'log': cmd_log, 'disk': cmd_disk,
+            'sample': cmd_sample, 'web': cmd_web, '_sup': cmd_sup}.get(a.verb, cmd_status)(a)
+    if hasattr(a, 'refused') and not a.anyway:
+        suggest_peers(a, *a.refused)
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())

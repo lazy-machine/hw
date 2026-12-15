@@ -1,0 +1,6 @@
+[Unit]
+Description=Record one hw sample of machine and user activity
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/hw sample

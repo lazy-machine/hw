@@ -1,0 +1,9 @@
+[Unit]
+Description=Record an hw sample every 10 minutes
+
+[Timer]
+OnCalendar=*:0/10
+Persistent=false
+
+[Install]
+WantedBy=timers.target
