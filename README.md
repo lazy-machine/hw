@@ -8,6 +8,8 @@ Bookings are soft. If a job won't fit, `hw run` exits with code 3 before
 launch and suggests a free slot when possible. Once a job starts, `hw`
 records and reports usage. It never limits, stops or kills the job.
 
+![The web panel with two example machines: free CPU, RAM, GPU memory and disk, with running jobs and bookings on a timeline](docs/dashboard.png)
+
 ## Install on one machine
 
 Local bookings need Linux and Python 3 (standard library only).
