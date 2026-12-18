@@ -33,6 +33,34 @@ def ask(**kw):
 
 
 class Logic(unittest.TestCase):
+    def test_peers_are_reached_by_tailnet_address(self):
+        status = {'Peer': {
+            'a': {'HostName': 'arch-machine', 'DNSName': 'arch-machine-1.tail.ts.net.', 'Online': False,
+                  'TailscaleIPs': ['100.1.1.1', 'fd7a::1']},
+            'b': {'HostName': 'arch-machine', 'DNSName': 'arch-machine.tail.ts.net.', 'Online': True,
+                  'TailscaleIPs': ['fd7a::2', '100.2.2.2']},
+            'c': {'HostName': 'Galaxy A12', 'DNSName': 'galaxy-a12.tail.ts.net.', 'TailscaleIPs': ['100.3.3.3']},
+            'd': {'HostName': 'nowhere', 'DNSName': 'nowhere.tail.ts.net.', 'TailscaleIPs': []}}}
+        done = subprocess.CompletedProcess([], 0, stdout=json.dumps(status))
+        with patch.object(hw.subprocess, 'run', return_value=done):
+            found = hw.tailnet_addresses()
+        self.assertEqual(found, {'arch-machine-1': '100.1.1.1', 'arch-machine': '100.2.2.2', 'galaxy-a12': '100.3.3.3',
+                                 'galaxy a12': '100.3.3.3'})
+        machines = {'arch-machine': {}, 'Galaxy-A12': {}, 'offline-box': {}, hw.HOST: {}}
+        with patch.dict(os.environ), patch.object(hw, 'machines', return_value=machines), \
+                patch.object(hw, 'tailnet_addresses', return_value=found):
+            del os.environ['HW_PEERS']
+            self.assertEqual(hw.peer_urls(), {'arch-machine': 'http://100.2.2.2:8470', 'Galaxy-A12': 'http://100.3.3.3:8470',
+                                              'offline-box': 'http://offline-box:8470'})
+
+    def test_without_tailscale_peers_keep_their_names(self):
+        for failure in (FileNotFoundError(), subprocess.TimeoutExpired('tailscale', 2)):
+            with patch.object(hw.subprocess, 'run', side_effect=failure):
+                self.assertEqual(hw.tailnet_addresses(), {})
+        for out in ('', 'not json', '[]', '{"Peer": null}'):
+            with patch.object(hw.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, stdout=out)):
+                self.assertEqual(hw.tailnet_addresses(), {})
+
     def test_vram_counts_compute_queue_memory_once(self):
         drm = 'drm-pdev: gpu\ndrm-client-id: 1\ndrm-memory-vram: 176128 KiB'
         files = {'/proc/10/fdinfo/1': drm, '/proc/10/fdinfo/2': drm, '/proc/20/fdinfo/1': drm,

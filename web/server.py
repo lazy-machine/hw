@@ -18,6 +18,7 @@ from pathlib import Path
 STATIC = Path(__file__).resolve().parent / 'static'
 PORT = 8470
 CACHE_SECS = 2.0
+ADDRESS_SECS = 60.0
 PEER_TIMEOUT = 1.8
 WRITE_TIMEOUT = 10.0
 MAX_BODY = 64 << 10
@@ -61,9 +62,20 @@ class Panel:
         if loopback:
             self.names.add('localhost')
         fleet = list(hw.machines()) if peers is None else list(peers)
-        self.peers = peers if peers is not None else {n: f'http://{n}:{port}' for n in fleet if n != hw.HOST}
+        self.fixed_peers = peers
         self.fleet = [hw.HOST] + [n for n in fleet if n != hw.HOST]
+        self.addresses, self.addresses_at, self.addresses_lock = {}, None, threading.Lock()
         self.cache, self.cache_lock, self.write_lock, self.undos = {}, threading.Lock(), threading.Lock(), []
+
+    @property
+    def peers(self):
+        if self.fixed_peers is not None:
+            return self.fixed_peers
+        with self.addresses_lock:
+            if self.addresses_at is None or time.monotonic() - self.addresses_at > ADDRESS_SECS:
+                self.addresses, self.addresses_at = self.hw.tailnet_addresses(), time.monotonic()
+            addresses = self.addresses
+        return {n: self.hw.peer_url(n, addresses, self.port) for n in self.fleet if n != self.hw.HOST}
 
     def local(self, hours):
         with self.cache_lock:

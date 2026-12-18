@@ -928,6 +928,19 @@ class Fleet(unittest.TestCase):
         with patch.object(web, 'WRITE_TIMEOUT', 0.5):
             self.assertEqual(self.a.call('POST', '/api/machines/quietbox/undo', {})[0], 502)
 
+    def test_configured_peers_use_tailnet_addresses_and_look_again_later(self):
+        self.assertEqual(list(self.hw_a.machines()), ['workstation', 'homeserver'])
+        a = Server(self.hw_a)
+        self.addCleanup(a.close)
+        port = a.port
+        with patch.object(self.hw_a, 'tailnet_addresses', return_value={}):
+            self.assertEqual(a.httpd.panel.peers, {'workstation': f'http://workstation:{port}', 'homeserver': f'http://homeserver:{port}'})
+        with patch.object(self.hw_a, 'tailnet_addresses', return_value={'workstation': '100.1.1.1'}) as ask:
+            self.assertEqual(a.httpd.panel.peers['workstation'], f'http://workstation:{port}')
+            ask.assert_not_called()
+            with patch.object(web, 'ADDRESS_SECS', 0.0):
+                self.assertEqual(a.httpd.panel.peers, {'workstation': f'http://100.1.1.1:{port}', 'homeserver': f'http://homeserver:{port}'})
+
     def test_broken_peers_give_the_error_shape(self):
         replies = {'garbage': b'hello\r\n\r\n',
                    'short': b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{',

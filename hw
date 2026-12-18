@@ -615,11 +615,35 @@ def who(c):
     return c['owner'] + (f' "{c["note"]}"' if c.get('note') else '')
 
 
+def tailnet_addresses():
+    """Each tailnet machine's Tailscale IPv4 address, by lower-case DNS label and host name. Reaching peers by
+    address works even where the system resolver does not use MagicDNS."""
+    try:
+        out = subprocess.run(['tailscale', 'status', '--json'], capture_output=True, text=True, timeout=PEER_TIMEOUT).stdout
+        peers = list((json.loads(out or '{}').get('Peer') or {}).values())
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        return {}
+    peers.sort(key=lambda p: not p.get('Online'))
+    found = {}
+    for key in (lambda p: (p.get('DNSName') or '').split('.')[0], lambda p: p.get('HostName') or ''):
+        for p in peers:
+            ip = next((a for a in p.get('TailscaleIPs') or [] if '.' in a), None)
+            if ip and key(p):
+                found.setdefault(key(p).lower(), ip)
+    return found
+
+
+def peer_url(name, addresses, port=WEB_PORT):
+    return f'http://{addresses.get(name.lower(), name)}:{port}'
+
+
 def peer_urls():
     """The other machines' `hw web` addresses by name. HW_PEERS (name=url, comma separated) replaces them."""
     if 'HW_PEERS' in os.environ:
         return dict(p.split('=', 1) for p in os.environ['HW_PEERS'].split(',') if p)
-    return {n: f'http://{n}:{WEB_PORT}' for n in machines() if n != HOST}
+    others = [n for n in machines() if n != HOST]
+    addresses = tailnet_addresses() if others else {}
+    return {n: peer_url(n, addresses) for n in others}
 
 
 def peer_state(name, url, hours):
