@@ -25,6 +25,7 @@ MAX_BODY = 64 << 10
 UNDO_KEEP = 20
 VERBS = ('create', 'change', 'drop', 'undo')
 POOL = concurrent.futures.ThreadPoolExecutor(8)
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def tailnet():
@@ -96,7 +97,8 @@ class Panel:
         return {'what': u['what'], 'at': u['at']}
 
     def fleet_state(self, hours):
-        jobs = {n: POOL.submit(self.fetch, n, hours) for n in self.fleet if n != self.hw.HOST}
+        peers = self.peers
+        jobs = {n: POOL.submit(self.peer_get, n, f'/api/local?hours={hours:g}', peers) for n in self.fleet if n != self.hw.HOST}
         out = {self.hw.HOST: self.local(hours)}
         done, _ = concurrent.futures.wait(jobs.values(), timeout=PEER_TIMEOUT + 0.2)
         for n, f in jobs.items():
@@ -104,13 +106,10 @@ class Panel:
         return {'now': time.time(), 'owner': self.hw.web_owner(), 'local': self.hw.HOST,
                 'machines': {n: out[n] for n in self.fleet}}
 
-    def fetch(self, name, hours):
-        return self.peer_get(name, f'/api/local?hours={hours:g}')
-
-    def peer_get(self, name, path):
-        url = self.peers[name] + path
+    def peer_get(self, name, path, peers=None):
+        url = (peers or self.peers)[name] + path
         try:
-            with urllib.request.urlopen(url, timeout=PEER_TIMEOUT) as r:
+            with DIRECT.open(url, timeout=PEER_TIMEOUT) as r:
                 data = json.loads(r.read())
         except (OSError, ValueError) as e:
             return {'error': f'{name} did not answer: {getattr(e, "reason", e)}'}
@@ -144,7 +143,7 @@ class Panel:
                                      data=json.dumps(body).encode(), method='POST',
                                      headers={'Content-Type': 'application/json'})
         try:
-            with urllib.request.urlopen(req, timeout=WRITE_TIMEOUT) as r:
+            with DIRECT.open(req, timeout=WRITE_TIMEOUT) as r:
                 code, data = r.status, json.loads(r.read())
         except urllib.error.HTTPError as e:
             with e:

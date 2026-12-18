@@ -57,7 +57,7 @@ class Logic(unittest.TestCase):
         for failure in (FileNotFoundError(), subprocess.TimeoutExpired('tailscale', 2)):
             with patch.object(hw.subprocess, 'run', side_effect=failure):
                 self.assertEqual(hw.tailnet_addresses(), {})
-        for out in ('', 'not json', '[]', '{"Peer": null}'):
+        for out in ('', 'not json', '[]', '{"Peer": null}', '{"Peer": {"node": null}}'):
             with patch.object(hw.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, stdout=out)):
                 self.assertEqual(hw.tailnet_addresses(), {})
 

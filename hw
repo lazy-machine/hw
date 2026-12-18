@@ -620,7 +620,7 @@ def tailnet_addresses():
     address works even where the system resolver does not use MagicDNS."""
     try:
         out = subprocess.run(['tailscale', 'status', '--json'], capture_output=True, text=True, timeout=PEER_TIMEOUT).stdout
-        peers = list((json.loads(out or '{}').get('Peer') or {}).values())
+        peers = [p for p in (json.loads(out or '{}').get('Peer') or {}).values() if isinstance(p, dict)]
     except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
         return {}
     peers.sort(key=lambda p: not p.get('Online'))
@@ -660,9 +660,10 @@ def peer_state(name, url, hours):
 
 def ask_peers(hours=1):
     """Start asking every other machine for its state. Call the result to get {name: state or {'error': why}}."""
+    urls = peer_urls()
     found, deadline = {}, time.monotonic() + PEER_TIMEOUT + 0.2
     threads = {n: threading.Thread(target=lambda n=n, url=url: found.update({n: peer_state(n, url, hours)}), daemon=True)
-               for n, url in peer_urls().items()}
+               for n, url in urls.items()}
     for t in threads.values():
         t.start()
 
