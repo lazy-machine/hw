@@ -928,6 +928,44 @@ class Fleet(unittest.TestCase):
         with patch.object(web, 'WRITE_TIMEOUT', 0.5):
             self.assertEqual(self.a.call('POST', '/api/machines/quietbox/undo', {})[0], 502)
 
+    def test_configured_peers_use_tailnet_addresses_and_look_again_later(self):
+        self.assertEqual(list(self.hw_a.machines()), ['workstation', 'homeserver'])
+        a = Server(self.hw_a)
+        self.addCleanup(a.close)
+        port = a.port
+        with patch.object(self.hw_a, 'tailnet_addresses', return_value={}):
+            self.assertEqual(a.httpd.panel.peers, {'workstation': f'http://workstation:{port}', 'homeserver': f'http://homeserver:{port}'})
+        with patch.object(self.hw_a, 'tailnet_addresses', return_value={'workstation': '100.1.1.1'}) as ask:
+            self.assertEqual(a.httpd.panel.peers['workstation'], f'http://workstation:{port}')
+            ask.assert_not_called()
+            with patch.object(web, 'ADDRESS_SECS', 0.0):
+                self.assertEqual(a.httpd.panel.peers, {'workstation': f'http://100.1.1.1:{port}', 'homeserver': f'http://homeserver:{port}'})
+
+    def test_a_slow_address_lookup_does_not_eat_the_peer_wait(self):
+        a = Server(self.hw_a)
+        self.addCleanup(a.close)
+        far = web.serve(self.hw_b, '127.0.0.2', a.port, peers={})
+        threading.Thread(target=far.serve_forever, daemon=True).start()
+        self.addCleanup(far.server_close)
+        self.addCleanup(far.shutdown)
+
+        def slow_lookup():
+            time.sleep(web.PEER_TIMEOUT + 0.5)
+            return {'workstation': '127.0.0.2'}
+        proxy = {'http_proxy': 'http://127.0.0.1:9', 'HTTP_PROXY': 'http://127.0.0.1:9', 'no_proxy': '', 'NO_PROXY': ''}
+        with patch.object(self.hw_a, 'tailnet_addresses', slow_lookup), \
+                patch.dict(os.environ, proxy):
+            code, data = a.call('GET', '/api/state?hours=2')
+        self.assertEqual(code, 200)
+        self.assertEqual(data['machines']['workstation']['host'], 'peerbox')
+        self.assertIn('error', data['machines']['homeserver'])
+
+        def slow_urls():
+            time.sleep(self.hw_a.PEER_TIMEOUT + 0.5)
+            return {'peerbox': f'http://127.0.0.1:{self.b.port}'}
+        with patch.object(self.hw_a, 'peer_urls', slow_urls):
+            self.assertEqual(self.hw_a.ask_peers(2)()['peerbox']['host'], 'peerbox')
+
     def test_broken_peers_give_the_error_shape(self):
         replies = {'garbage': b'hello\r\n\r\n',
                    'short': b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{',

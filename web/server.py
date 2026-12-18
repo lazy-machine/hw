@@ -18,12 +18,14 @@ from pathlib import Path
 STATIC = Path(__file__).resolve().parent / 'static'
 PORT = 8470
 CACHE_SECS = 2.0
+ADDRESS_SECS = 60.0
 PEER_TIMEOUT = 1.8
 WRITE_TIMEOUT = 10.0
 MAX_BODY = 64 << 10
 UNDO_KEEP = 20
 VERBS = ('create', 'change', 'drop', 'undo')
 POOL = concurrent.futures.ThreadPoolExecutor(8)
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def tailnet():
@@ -61,9 +63,20 @@ class Panel:
         if loopback:
             self.names.add('localhost')
         fleet = list(hw.machines()) if peers is None else list(peers)
-        self.peers = peers if peers is not None else {n: f'http://{n}:{port}' for n in fleet if n != hw.HOST}
+        self.fixed_peers = peers
         self.fleet = [hw.HOST] + [n for n in fleet if n != hw.HOST]
+        self.addresses, self.addresses_at, self.addresses_lock = {}, None, threading.Lock()
         self.cache, self.cache_lock, self.write_lock, self.undos = {}, threading.Lock(), threading.Lock(), []
+
+    @property
+    def peers(self):
+        if self.fixed_peers is not None:
+            return self.fixed_peers
+        with self.addresses_lock:
+            if self.addresses_at is None or time.monotonic() - self.addresses_at > ADDRESS_SECS:
+                self.addresses, self.addresses_at = self.hw.tailnet_addresses(), time.monotonic()
+            addresses = self.addresses
+        return {n: self.hw.peer_url(n, addresses, self.port) for n in self.fleet if n != self.hw.HOST}
 
     def local(self, hours):
         with self.cache_lock:
@@ -84,7 +97,8 @@ class Panel:
         return {'what': u['what'], 'at': u['at']}
 
     def fleet_state(self, hours):
-        jobs = {n: POOL.submit(self.fetch, n, hours) for n in self.fleet if n != self.hw.HOST}
+        peers = self.peers
+        jobs = {n: POOL.submit(self.peer_get, n, f'/api/local?hours={hours:g}', peers) for n in self.fleet if n != self.hw.HOST}
         out = {self.hw.HOST: self.local(hours)}
         done, _ = concurrent.futures.wait(jobs.values(), timeout=PEER_TIMEOUT + 0.2)
         for n, f in jobs.items():
@@ -92,13 +106,10 @@ class Panel:
         return {'now': time.time(), 'owner': self.hw.web_owner(), 'local': self.hw.HOST,
                 'machines': {n: out[n] for n in self.fleet}}
 
-    def fetch(self, name, hours):
-        return self.peer_get(name, f'/api/local?hours={hours:g}')
-
-    def peer_get(self, name, path):
-        url = self.peers[name] + path
+    def peer_get(self, name, path, peers=None):
+        url = (peers or self.peers)[name] + path
         try:
-            with urllib.request.urlopen(url, timeout=PEER_TIMEOUT) as r:
+            with DIRECT.open(url, timeout=PEER_TIMEOUT) as r:
                 data = json.loads(r.read())
         except (OSError, ValueError) as e:
             return {'error': f'{name} did not answer: {getattr(e, "reason", e)}'}
@@ -132,7 +143,7 @@ class Panel:
                                      data=json.dumps(body).encode(), method='POST',
                                      headers={'Content-Type': 'application/json'})
         try:
-            with urllib.request.urlopen(req, timeout=WRITE_TIMEOUT) as r:
+            with DIRECT.open(req, timeout=WRITE_TIMEOUT) as r:
                 code, data = r.status, json.loads(r.read())
         except urllib.error.HTTPError as e:
             with e:

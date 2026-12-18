@@ -72,9 +72,11 @@ fleet. Each person should run their own fleet on their own tailnet.
    cp -i machines.example.json ~/.config/hw/machines.json
    ```
 
-   Use exact hostnames as keys. Each machine reads the others at
-   `http://<name>:8470`, so each name must resolve to its Tailscale address
-   from every other machine.
+   Use each machine's exact hostname (what `hostname` prints there) as its
+   key. Each machine looks the others up in `tailscale status` by that name
+   and reads them at their Tailscale address on port 8470, so MagicDNS does
+   not need to work everywhere. If Tailscale lists a machine under another
+   name, the key must still resolve to its Tailscale address.
 3. With Tailscale connected, enable the systemd user units on each machine.
 
    ```bash
